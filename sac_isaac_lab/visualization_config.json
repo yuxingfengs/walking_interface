@@ -1,0 +1,19 @@
+{
+  "experiment": "walk_lateral_random_vx",
+  "run": "config_3c1d7eeb8a0302c6/train_20261122T135306Z_23c6f4",
+  "checkpoint": "best_or_latest",
+  "num_envs": 1,
+  "headless": false,
+  "initial_command": {"vx": 0.07756587, "vy": 0.02, "yaw_rate": 0.0},
+  "display": {
+    "angle_scale": true,
+    "distance_scale": true,
+    "ring_spacing_m": 0.5,
+    "axes": true,
+    "start_marker": true,
+    "trajectory": true,
+    "heading": true,
+    "velocity_arrows": true,
+    "telemetry": true
+  }
+}

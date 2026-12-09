@@ -1,5 +1,5 @@
 {
-  "total_env_steps": 260000,
+  "total_env_steps": 1000000,
   "seed": 1,
   "sac": {
     "hidden": [

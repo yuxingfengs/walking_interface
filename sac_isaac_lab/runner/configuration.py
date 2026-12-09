@@ -18,6 +18,7 @@ if not Path(__file__).with_name('runtime_versions.py').is_file():
 SAC = CODE/'source_tasks'
 ROOT = CODE.parent
 PROJECT_CONFIG = SAC / 'config.json'
+WALK_EXPERIMENTS = ('walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx')
 
 
 def experiment_directory(name, root=EXPERIMENTS):
@@ -83,9 +84,41 @@ def launch_configuration(experiment=None, options=None):
     return cfg
 
 
+def upgrade_legacy_physics(settings, target=None):
+    """Upgrade saved simulator settings while preserving unrelated experiment settings."""
+    revision = settings.get('physics_revision', 1)
+    if revision not in (1, 2, 3):
+        return settings
+    if target is None:
+        target = read_json(SIM / 'setup/simulator_config.json')
+    settings = dict(settings, physics_revision=4)
+    if revision < 3:
+        settings['v6_leg_continuous_torque'] = copy.deepcopy(target['v6_leg_continuous_torque'])
+    if revision == 1 and 'standing' in settings:
+        settings['standing'] = dict(settings['standing'], self_collisions=True)
+    if revision == 1 and 'self_collisions' in settings:
+        settings['self_collisions'] = True
+    if 'webots_leg_servo' in settings:
+        previous = settings.pop('webots_leg_servo')
+        if 'v6_position_servo' in target:
+            servo = copy.deepcopy(target['v6_position_servo'])
+            decimation = target['decimation']
+        else:
+            walk = target['walking']
+            servo = copy.deepcopy(walk['v6_position_servo'])
+            decimation = walk['physics_steps_per_action']
+        if 'velocity_limits_rad_s' in previous:
+            servo['velocity_limits_rad_s'] = previous['velocity_limits_rad_s']
+        else:
+            servo['velocity_limits_rad_s'] = {j: p[0] for j, p in previous['limits_by_joint'].items()}
+        period = settings['physics_dt'] * settings['decimation']
+        settings.update(v6_position_servo=servo, decimation=decimation, physics_dt=period / decimation)
+    return settings
+
+
 def simulator_settings(settings_path=None):
     settings_path = Path(settings_path or SIM / 'setup/simulator_config.json').resolve()
-    settings = read_json(settings_path)
+    settings = upgrade_legacy_physics(read_json(settings_path))
     for key in ('asset','urdf_source','nao_meshes_path','isaac_python','isaac_sim_path','isaac_lab_path'):
         value = settings.get(key)
         if value and not Path(value).is_absolute():
@@ -120,20 +153,34 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
         raise ValueError('Expected the four approved upper-body initial joint positions')
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in upper_pose.values()):
         raise ValueError('Upper-body initial joint positions must be finite radians')
-    spec = importlib.util.spec_from_file_location('_isaac_sac_project', SAC / 'project.py')
-    project = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(project)
-    project_settings = read_json(PROJECT_CONFIG)
-    backend = project_settings.get('backend_overrides', {}).get(settings['backend'], {})
-    experiment = experiment or backend.get('current_experiment') or project_settings['current_experiment']
-    if experiment in ('omni_step', 'walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx'):
-        settings['experiment_variant'] = experiment
-        experiment = 'omni'
-    settings['experiment_id'] = experiment
-    omni = read_json(experiment_directory('omni')/'config.json') if experiment == 'omni' else None
-    source_id = omni['source_experiment'] if omni else experiment
-    descriptor_folder = experiment_directory('004') if experiment == '004' else None
-    cfg = copy.deepcopy(project.training_configuration(experiment=source_id, descriptor_folder=descriptor_folder))
+    public = read_json(CODE/'config.json')
+    experiment = experiment or public['current_experiment']
+    walking = experiment in WALK_EXPERIMENTS
+    walk_physics = settings.pop('walking', None)
+    if walking:
+        if walk_physics is None:
+            # Simulator snapshots written before the walking section was centralized.
+            walk_physics = read_json(SIM/'setup/simulator_config.json')['walking']
+        settings.update(experiment_variant=experiment, experiment_id='omni')
+        common = public['walking']
+        cfg = common['task']
+        cfg['environment']['motor_velocity_scale'] = walk_physics['motor_velocity_scale']
+        cfg['webots']['world_template'] = str((SAC/cfg['webots']['world_template']).resolve())
+        cfg['webots']['python'] = sys.executable
+        cfg['experiment_scoped_assets'] = False
+    else:
+        spec = importlib.util.spec_from_file_location('_isaac_sac_project', SAC / 'project.py')
+        project = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(project)
+        project_settings = read_json(PROJECT_CONFIG)
+        if experiment == 'omni_step':
+            settings['experiment_variant'] = experiment
+            experiment = 'omni'
+        settings['experiment_id'] = experiment
+        omni = read_json(experiment_directory('omni')/'config.json') if experiment == 'omni' else None
+        source_id = omni['source_experiment'] if omni else experiment
+        descriptor_folder = experiment_directory('004') if experiment == '004' else None
+        cfg = copy.deepcopy(project.training_configuration(experiment=source_id, descriptor_folder=descriptor_folder))
     hyperparameter_path = CODE/'training_config.json'
     hyperparameters = read_json(hyperparameter_path)
     if (cfg.get('algorithm') != 'sac' or not cfg['initialization'].get('use_bc') or
@@ -143,90 +190,88 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
     if abs(settings['physics_dt'] * settings['decimation'] -
            cfg['webots']['control_time_step_ms'] / 1000.) > 1e-9:
         raise ValueError('Isaac and source SAC control intervals differ')
-    shared = project_settings['training']
-    if type(shared['total_env_steps']) is not int or shared['total_env_steps'] <= 0:
-        raise ValueError('Invalid SAC project online budget')
-    source_budget = cfg['training']['total_env_steps']
-    output_root = HERE
-    budget_path = PROJECT_CONFIG
-    budget_field = 'training.total_env_steps'
-    if experiment in ('004', 'omni'):
+    if walking:
         from standing_check import configure_standing_pose
         configure_standing_pose(settings, 'ddpg_settled', SIM/'assets')
+        source_budget = common['source_webots_budget']
         output_root = experiment_directory(experiment)
-        budget_path = Path(cfg['project_layout']['experiment_folder']) / 'config.json'
-        budget_field = 'webots_total_env_steps'
-    else:
-        cfg['training']['total_env_steps'] = shared['total_env_steps']
-    if omni:
-        budget_path = output_root/'config.json'
         budget_field = 'total_env_steps'
-        cfg['training'].pop('online_fixed_cycle_limit')
-        cfg['training'].update(total_env_steps=omni[budget_field], omni_curriculum={
-            key: omni[key] for key in ('block_steps', 'walk_speed_steps', 'turn_ramp_steps', 'turn_peak_rad_s', 'walk_stages')})
-        cfg.update(experiment='omni', experiment_name=omni['name'],
-                   reward_module_path=str(output_root/'reward.py'),
-                   reward_source_sha256=sha(output_root/'reward.py'))
-        if settings.get('experiment_variant') in ('walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx'):
-            output_root = experiment_directory('walk_only')
-            walk_root = output_root
+        if experiment == 'walk_lateral_random_vx':
+            recipe = runpy.run_path(str(output_root/'training.py'))
+            walk = {k: recipe[k] for k in ('commands_m_s', 'hold_steps', 'vx_range_m_s')}
+            budget_path = hyperparameter_path
+            walk['total_env_steps'] = hyperparameters['total_env_steps']
+            if options is None:
+                options = public
+        else:
             budget_path = output_root/'config.json'
             walk = read_json(budget_path)
-            if settings['experiment_variant'] != 'walk_only':
+        if type(walk['total_env_steps']) is not int or walk['total_env_steps'] < 1:
+            raise ValueError('total_env_steps must be a positive integer')
+        if 'vx_range_m_s' in walk:
+            cfg['environment']['command_ranges'][0] = walk['vx_range_m_s']
+        if experiment == 'walk_lateral':
+            settings['num_envs'] = walk['num_envs']
+            if type(settings['num_envs']) is not int or settings['num_envs'] < 1:
+                raise ValueError('walk_lateral num_envs must be a positive integer')
+        steps_per_action = walk_physics['physics_steps_per_action']
+        if type(steps_per_action) is not int or steps_per_action < 1:
+            raise ValueError('Walk physics_steps_per_action must be a positive integer')
+        settings['physics_dt'] = cfg['webots']['control_time_step_ms'] / (1000. * steps_per_action)
+        settings['decimation'] = steps_per_action
+        settings['v6_position_servo'] = walk_physics['v6_position_servo']
+        if not for_bc_fit:
+            manifest_path = CODE / common['bc_manifest']
+            manifest = read_json(manifest_path)
+            if manifest['network_inputs'] != cfg['network_inputs']:
+                raise ValueError('Walk BC Actor input layout mismatch')
+            cfg['initialization'].update(actor_path=str(manifest_path.parent / manifest['checkpoint']),
+                                         sha256=manifest['checkpoint_sha256'],
+                                         source_network_inputs=manifest['network_inputs'])
+        cfg['training'].update(total_env_steps=walk['total_env_steps'], walk_commands={
+            key: walk[key] for key in ('commands_m_s', 'hold_steps')})
+        if 'repeat_from_index' in walk:
+            cfg['training']['walk_commands']['repeat_from_index'] = walk['repeat_from_index']
+        scale = common['tracking_scale_m_s']
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError('Walk tracking scale must be finite and positive')
+        cfg['reward']['biped_tracking'].update(walk_reward_revision='body_xy_linear_fixed_scale_v5',
+                                              tracking_scale_m_s=scale)
+        reward = CODE/'training/basewalk/walking_reward.py'
+        cfg.update(experiment=experiment, experiment_name=experiment,
+                   reward_module_path=str(reward), reward_source_sha256=sha(reward))
+    else:
+        shared = project_settings['training']
+        if type(shared['total_env_steps']) is not int or shared['total_env_steps'] <= 0:
+            raise ValueError('Invalid SAC project online budget')
+        source_budget = cfg['training']['total_env_steps']
+        output_root = HERE
+        budget_path = PROJECT_CONFIG
+        budget_field = 'training.total_env_steps'
+        if experiment in ('004', 'omni'):
+            from standing_check import configure_standing_pose
+            configure_standing_pose(settings, 'ddpg_settled', SIM/'assets')
+            output_root = experiment_directory(experiment)
+            budget_path = Path(cfg['project_layout']['experiment_folder']) / 'config.json'
+            budget_field = 'webots_total_env_steps'
+        else:
+            cfg['training']['total_env_steps'] = shared['total_env_steps']
+        if omni:
+            budget_path = output_root/'config.json'
+            budget_field = 'total_env_steps'
+            cfg['training'].pop('online_fixed_cycle_limit')
+            cfg['training'].update(total_env_steps=omni[budget_field], omni_curriculum={
+                key: omni[key] for key in ('block_steps', 'walk_speed_steps', 'turn_ramp_steps', 'turn_peak_rad_s', 'walk_stages')})
+            cfg.update(experiment='omni', experiment_name=omni['name'],
+                       reward_module_path=str(output_root/'reward.py'),
+                       reward_source_sha256=sha(output_root/'reward.py'))
+            if 'experiment_variant' in settings:
                 output_root = experiment_directory(settings['experiment_variant'])
-                if settings['experiment_variant'] == 'walk_lateral_random_vx':
-                    recipe = runpy.run_path(str(output_root/'training.py'))
-                    budget_path = hyperparameter_path
-                    budget = hyperparameters['total_env_steps']
-                    if type(budget) is not int or budget < 1:
-                        raise ValueError('total_env_steps must be a positive integer')
-                    if options is None:
-                        options = read_json(CODE/'config.json')
-                    walk.update(commands_m_s=recipe['commands_m_s'], hold_steps=recipe['hold_steps'],
-                                vx_range_m_s=recipe['vx_range_m_s'], total_env_steps=budget)
-                else:
-                    budget_path = output_root/'config.json'
-                    walk.update(read_json(budget_path))
-                if 'vx_range_m_s' in walk:
-                    cfg['environment']['command_ranges'][0] = walk['vx_range_m_s']
-            if settings['experiment_variant'] == 'walk_lateral':
-                count = walk.get('num_envs', 1)
-                if type(count) is not int or count < 1:
-                    raise ValueError('walk_lateral num_envs must be a positive integer')
-                settings['num_envs'] = count
-            steps_per_action = walk['physics_steps_per_action']
-            if type(steps_per_action) is not int or steps_per_action < 1:
-                raise ValueError('Walk physics_steps_per_action must be a positive integer')
-            settings['physics_dt'] = cfg['webots']['control_time_step_ms'] / (1000. * steps_per_action)
-            settings['decimation'] = steps_per_action
-            settings['webots_leg_servo'] = walk['webots_leg_servo']
-            if not for_bc_fit:
-                manifest_path = walk_root / walk['bc_manifest']
-                manifest = read_json(manifest_path)
-                if manifest['network_inputs'] != cfg['network_inputs']:
-                    raise ValueError('Walk BC Actor input layout mismatch')
-                cfg['initialization'].update(actor_path=str(manifest_path.parent / manifest['checkpoint']),
-                                             sha256=manifest['checkpoint_sha256'],
-                                             source_network_inputs=manifest['network_inputs'])
-            del cfg['training']['omni_curriculum']
-            cfg['training'].update(total_env_steps=walk['total_env_steps'], walk_commands={
-                key: walk[key] for key in ('commands_m_s', 'hold_steps')})
-            if 'repeat_from_index' in walk:
-                cfg['training']['walk_commands']['repeat_from_index'] = walk['repeat_from_index']
-            scale = walk['tracking_scale_m_s']
-            if not math.isfinite(scale) or scale <= 0:
-                raise ValueError('Walk tracking scale must be finite and positive')
-            cfg['reward']['biped_tracking'].update(walk_reward_revision='body_xy_linear_fixed_scale_v5',
-                                                  tracking_scale_m_s=scale)
-            cfg.update(experiment=settings['experiment_variant'], experiment_name=settings['experiment_variant'],
-                       reward_module_path=str(walk_root/'reward.py'), reward_source_sha256=sha(walk_root/'reward.py'))
-        elif 'experiment_variant' in settings:
-            output_root = experiment_directory(settings['experiment_variant'])
-            turn = read_json(output_root/'turn.json')
-            curriculum = cfg['training']['omni_curriculum']
-            del curriculum['turn_ramp_steps']
-            curriculum.update(turn)
-            cfg['experiment_name'] = settings['experiment_variant']
+                turn = read_json(output_root/'turn.json')
+                curriculum = cfg['training']['omni_curriculum']
+                del curriculum['turn_ramp_steps']
+                curriculum.update(turn)
+                cfg['experiment_name'] = settings['experiment_variant']
     if options is not None:
         name = settings.get('experiment_variant', experiment)
         count = options.get('num_envs', settings['num_envs'])
@@ -244,7 +289,8 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
     cfg['sac'] = hyperparameters['sac']
     cfg['training'].update(online)
     cfg['source_webots'] = cfg.pop('webots')
-    cfg['environment'].update(reset_mode='isaac_state', floor_z=0., yaw_source='isaac_truth')
+    if not walking:
+        cfg['environment'].update(reset_mode='isaac_state', floor_z=0., yaw_source='isaac_truth')
     cfg['backend'] = 'isaac_lab_physx'
     cfg['experiment'] = 'isaac_' + cfg['experiment']
     asset = Path(os.environ.get('NAO_ISAAC_ASSET', settings['asset']))
@@ -253,7 +299,7 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
     asset = relocated_experiment_path(asset, HERE) if not asset.exists() else asset
     cfg['isaac'] = dict(settings, asset=str(asset.resolve()))
     cfg['project_layout'] = dict(project_root=str(HERE), experiment_folder=str(output_root),
-        config_path=str(settings_path), config_sha256=sha(settings_path),
+        config_path=str(settings_path), config_sha256=sha(settings_path), simulator_config_layout=2,
         runs_root=str(output_root / 'runs'), reports_root=str(output_root / 'reports'))
     cfg['budget_source'] = dict(path=str(budget_path), sha256=sha(budget_path),
         field=budget_field, source_webots_budget=source_budget,

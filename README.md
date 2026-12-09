@@ -21,7 +21,7 @@ The last command should return `True`. If it returns `False`, ask the maintainer
 **Each new run starts SAC training at step 0 with an actor pretrained by behavior cloning (BC) on expert walking demonstrations.** After running `git lfs pull`, check that the following directory contains `manifest.json` and the actor file it names.
 
 ```text
-sac_isaac_lab/experiments/training_trials/walk_only/bc/webots_forward/
+sac_isaac_lab/assets/bc/webots_forward/
 ```
 
 The launcher checks the BC actor against the SHA-256 digest in the manifest. Continue restores the selected model and its training progress. To continue someone else's run, you need its checkpoint and original training log.

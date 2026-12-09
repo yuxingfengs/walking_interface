@@ -15,6 +15,23 @@ def sample(step, *, robot=0, clock=None, episode=1, vx=0., vy=0., wz=0., actual=
 
 
 class TrackingReportTests(unittest.TestCase):
+    @patch('scripts.tracking_report.DIRECTION_WINDOW_SIZE', 3)
+    def test_signed_direction_means_by_global_step(self):
+        rows = [sample(1, clock=1, vx=.1, vy=-.1, actual=(.1, .05, 0.)),
+                sample(3, clock=2, vx=.2, actual=(.1, .9, 0.)),
+                sample(2, robot=1, clock=1, vy=-.1, actual=(.8, .05, 0.)),
+                sample(4, robot=1, clock=2, vx=-.1, actual=(-.12, 0., 0.))]
+        first, last = build_report_data(rows, {'training': {}}, 4)['direction_windows']
+        self.assertEqual([(w['start'], w['end']) for w in (first, last)], [(1, 3), (4, 4)])
+        self.assertEqual(set(first['directions']), {'+vx', '-vy'})
+        forward = first['directions']['+vx']
+        self.assertEqual(forward['n'], 2)
+        self.assertAlmostEqual(forward['commanded'], .15)
+        self.assertAlmostEqual(forward['actual'], .1)
+        self.assertAlmostEqual(forward['attainment'], 100 * 2/3)
+        self.assertAlmostEqual(first['directions']['-vy']['attainment'], -50.)
+        self.assertAlmostEqual(last['directions']['-vx']['attainment'], 120.)
+
     @patch('scripts.tracking_report.EARLY_STEPS', 2)
     @patch('scripts.tracking_report.LATE_STEPS', 1)
     def test_first_last_reduction(self):

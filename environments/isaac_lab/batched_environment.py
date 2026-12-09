@@ -27,18 +27,18 @@ class PhysicsTrace:
         self.tick += 1
         self.previous, self.frames = self.frames, []
 
-    def capture(self, substep, drive_velocity):
+    def capture(self, substep, drive_position):
         env = self.env
         data = env.robot.data
         fields = dict(root_xyz_w=data.root_link_pos_w, root_quat_wxyz=data.root_link_quat_w,
                       gravity_b=data.projected_gravity_b, angular_velocity_b=data.root_ang_vel_b,
                       joint_rad=data.joint_pos, joint_rad_s=data.joint_vel,
                       target_rad=env.targets)
-        if drive_velocity is not None:
-            fields['drive_target_rad_s'] = drive_velocity
+        if drive_position is not None:
+            fields['held_drive_target_rad'] = drive_position
         if substep:
             for name, foot in zip(env.settings['feet'], env.feet):
-                fields[name + '_force_xyz_w_N'] = foot.data.net_forces_w[:, 0]
+                fields[name + '_force_xyz_w_N'] = foot.data.force_matrix_w[:, 0].sum(dim=1)
         layout = [(key, value.shape[1]) for key, value in fields.items()]
         self.frames.append((self.tick, substep, layout, torch.cat(list(fields.values()), dim=1)))
         if substep == 0 and self.awaiting_reset_sample:
@@ -116,8 +116,9 @@ class ResetDiagnostics:
                 continue
             speed = abs(block[:, fields['joint_rad_s']])
             height = block[:, fields['root_xyz_w']][:, 2]
-            if 'initial_z' not in sample:
-                sample['initial_z'] = float(self.trace.after_reset[i][3][i, 2].item())
+            if len(sample['blocks']) <= 2:
+                # The first two ticks start at different commanded reset heights.
+                sample['initial_z'] = float(self.trace.frames[0][3][i, 2].item())
             z0 = sample['initial_z']
             alert = (speed > 50.).any(axis=1) | (abs(height - z0) > .25) | ~np.isfinite(block).all(axis=1)
             hits = np.flatnonzero(alert)
@@ -135,6 +136,9 @@ class ResetDiagnostics:
         reset_tick, before = self.trace.reset_context[i]
         meta = dict(mode=self.mode, env_id=i, outcome=outcome, seed=self.trace.env.cfg['seed'],
                     reset_after_tick=reset_tick, physics_dt_s=self.trace.env.settings['physics_dt'],
+                    clearance_substeps=self.trace.env.settings['decimation'],
+                    clearance_height_offset_m=self.trace.env.reset_clearance_m,
+                    release_height_offset_m=self.trace.env.reset_release_offset_m,
                     context=sample['context'], simultaneous_reset_ids=sample['batch_ids'],
                     first_alert=sample['first_alert'], joint_names=list(self.trace.env.robot.joint_names),
                     drive_joint_names=[self.trace.env.robot.joint_names[k] for k in getattr(self.trace.env,'servo_ids',[])],
@@ -164,6 +168,7 @@ class WalkBatch:
                         env.robot.data.default_root_state.new_zeros((1, 3)))
         self.lanes = [copy.copy(env) for _ in clocks]
         self.history = {}
+        self.clearing_contacts = set()
         self.obs = {}
         self.folder = folder
         self.retry_at = {}
@@ -178,6 +183,7 @@ class WalkBatch:
 
     def isolate(self, i, reason, **details):
         settling = i in self.history
+        self.clearing_contacts.discard(i)
         self.diagnostics.finish(i, 'fault')
         lane = self.lanes[i]
         event = dict(time_unix=time.time(), env_id=i, reason=reason,
@@ -201,20 +207,11 @@ class WalkBatch:
         if not indices:
             return
         env = self.env
-        robot = env.robot
         self.trace.mark_reset(indices)
         self.diagnostics.start(indices, self.retry_at)
         ids = torch.tensor(indices, device=env.sim.device)
-        root = robot.data.default_root_state[ids].clone()
-        root[:, :3] += self.origins[ids]
-        robot.write_root_pose_to_sim(root[:, :7], env_ids=ids)
-        robot.write_root_velocity_to_sim(torch.zeros_like(root[:, 7:]), env_ids=ids)
-        q = robot.data.default_joint_pos[ids]
-        env.targets[ids] = q
-        robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=ids)
-        robot.reset(ids)
-        for foot in env.feet:
-            foot.reset(ids)
+        env.write_reset_pose(ids, env.reset_clearance_m)
+        self.clearing_contacts.update(indices)
         for i in indices:
             lane = self.lanes[i]
             lane.command = lane.persistent_fixed_cycle_stages.command(0, 0)
@@ -276,7 +273,10 @@ class WalkBatch:
             lane.yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
             lane.gyro_value = lane.gyro[:2]
             lane.actor_gyro_z = float(lane.gyro[2])
+        # Release staged robots after the shared tick so walking peers keep their normal timestep.
         for i in list(self.history):
+            if i in self.clearing_contacts:
+                continue
             history = self.history[i]
             history.append(forces[i])
             if len(history) == env.env['settle_steps']:
@@ -284,6 +284,10 @@ class WalkBatch:
                 if lane._fell():
                     self.isolate(i, 'fell during settle', height=float(lane.pos[2]),
                                  gravity_z=float(lane.gravity[2]))
+                    continue
+                lane.qvel = host(data.joint_vel[i, env.ids])
+                if not np.isfinite(lane.qvel).all():
+                    self.isolate(i, 'nonfinite joint velocity after settling')
                     continue
                 lane.support = SupportObservation(env.cfg['support_observation'], history)
                 self.obs[i] = lane._obs()
@@ -293,6 +297,10 @@ class WalkBatch:
                     self.recovering.remove(i)
                     with (self.folder/'lane_faults.jsonl').open('a', encoding='utf-8') as log:
                         log.write(json.dumps(dict(time_unix=time.time(), env_id=i, event='recovered')) + '\n')
+        if self.clearing_contacts:
+            ids = torch.tensor(sorted(self.clearing_contacts), device=env.sim.device)
+            env.write_reset_pose(ids, env.reset_release_offset_m)
+            self.clearing_contacts.clear()
         transitions = []
         for i, action in zip(active, executed if active else ()):
             if i in self.retry_at:

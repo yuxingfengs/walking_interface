@@ -146,5 +146,6 @@ def kit_arguments(settings, here, *, state_root=None, native_warp=False):
             cache = graph.parent / D3D12_SHADER_EXTENSION
             if not (cache/'config'/'extension.toml').is_file():
                 raise RuntimeError('Missing local D3D12 shader cache extension. Run configure_warp_extension.py.')
-            args.extend(['--/app/vulkan=false', '--ext-path', cache.as_posix(), '--/renderer/multiGpu/enabled=false'])
+            args.extend(['--/app/vulkan=false', '--ext-path', cache.as_posix()])
+            args.append('--/renderer/multiGpu/enabled=false')
     return ' '.join(args)

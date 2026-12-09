@@ -10,6 +10,69 @@ from configuration import CODE, SAC, SIM, launch_configuration, load_configurati
 
 
 class SingleRobotContractTests(unittest.TestCase):
+    def test_walking_drive_and_timing_come_from_selected_simulator_config(self):
+        public = read_json(CODE/'config.json')['walking']
+        self.assertNotIn('v6_position_servo', public)
+        self.assertNotIn('physics_steps_per_action', public)
+        self.assertNotIn('motor_velocity_scale', public['task']['environment'])
+        sim = read_json(SIM/'setup/simulator_config.json')
+        walk = sim['walking']
+        walk.update(physics_steps_per_action=20, motor_velocity_scale=.7)
+        servo = walk['v6_position_servo']
+        servo.update(command_period_s=.010, position_kp_Nm_per_rad=65.)
+        servo['velocity_limits_rad_s']['KneePitch'] = 5.
+        with tempfile.TemporaryDirectory() as loc:
+            path = Path(loc)/'simulator_config.json'
+            path.write_text(json.dumps(sim), encoding='utf-8')
+            cfg = load_configuration(path, experiment='walk_lateral_random_vx')
+        self.assertEqual(cfg['isaac']['v6_position_servo'], servo)
+        self.assertEqual(cfg['isaac']['decimation'], 20)
+        self.assertAlmostEqual(cfg['isaac']['physics_dt'], .002)
+        self.assertEqual(cfg['environment']['motor_velocity_scale'], .7)
+
+    def test_walking_configuration_and_snapshot_do_not_read_sibling_experiments(self):
+        import builtins
+        import io
+        from unittest.mock import patch
+        from main import snapshot
+        from configuration import WALK_EXPERIMENTS, experiment_directory
+
+        def guarded(original, own):
+            def open_file(path, *args, **kwargs):
+                if isinstance(path, (str, Path)):
+                    resolved = Path(path).resolve()
+                    if CODE/'experiments' in resolved.parents:
+                        self.assertIn(own, resolved.parents, str(resolved))
+                    self.assertNotIn(SAC/'experiments', resolved.parents, str(resolved))
+                return original(path, *args, **kwargs)
+            return open_file
+
+        for name in WALK_EXPERIMENTS:
+            own = experiment_directory(name)
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as loc, \
+                    patch.object(io, 'open', guarded(io.open, own)), \
+                    patch.object(builtins, 'open', guarded(builtins.open, own)):
+                cfg = launch_configuration(name)
+                settings = cfg['isaac']
+                folder = Path(loc)
+                snapshot(folder, settings, Path(settings['asset']), config=cfg)
+                sys.path.remove(str(folder/'source'))
+                self.assertEqual(cfg['experiment_name'], name)
+
+    def test_existing_walk_checkpoint_uses_same_packet_clock_as_new_training(self):
+        from configuration import simulator_settings, upgrade_legacy_physics
+        current = load_configuration(experiment='walk_lateral_random_vx')['isaac']
+        legacy = dict(current, physics_revision=3, physics_dt=.005, decimation=8)
+        servo = legacy.pop('v6_position_servo')
+        legacy['webots_leg_servo'] = dict(position_gain_per_s=10., physx_velocity_damping=7.,
+                                         velocity_limits_rad_s=servo['velocity_limits_rad_s'])
+        for target in (current, simulator_settings()):
+            upgraded = upgrade_legacy_physics(legacy, target)
+            self.assertEqual(upgraded, current)
+            self.assertAlmostEqual(upgraded['physics_dt'] * upgraded['decimation'], .040)
+            self.assertAlmostEqual(servo['command_period_s'] / upgraded['physics_dt'], 3.)
+        self.assertIn('webots_leg_servo', legacy)
+
     def test_random_walk_start_uses_expert_actor_and_fresh_learner(self):
         import torch
         sys.path.insert(0, str(CODE/'training'))
@@ -127,7 +190,7 @@ class SingleRobotContractTests(unittest.TestCase):
             self.assertEqual(sha(cfg['reward_module_path']), cfg['reward_source_sha256'])
             self.assertEqual(read_json(folder / 'effective_config.json')['budget_source'], cfg['budget_source'])
             self.assertTrue((folder / 'source/bc_manifest.json').is_file())
-            self.assertEqual(sha(folder/'source/project_config.json'), sha(SAC/'config.json'))
+            self.assertEqual(sha(folder/'source/isaac_config.json'), sha(CODE/'config.json'))
             self.assertIn('basewalk/sac.py', cfg['source_hashes'])
             for name in ('environment.py', 'batched_environment.py', 'joint_initialization.py'):
                 self.assertEqual(cfg['source_hashes'][name], sha(SIM/name))

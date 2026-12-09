@@ -13,7 +13,7 @@ import shutil
 import sys
 import uuid
 
-from configuration import CODE, HERE, SAC, SIM, checkpoint_path, experiment_directory, launch_configuration, load_configuration
+from configuration import CODE, HERE, SAC, SIM, WALK_EXPERIMENTS, checkpoint_path, experiment_directory, launch_configuration, load_configuration
 from asset_contract import inspect_asset
 from runtime_versions import require_versions, kit_arguments, dependency_status, project_experience
 
@@ -64,18 +64,18 @@ def snapshot(folder, settings, asset, mode='check', *, config=None):
         for name in names:
             shutil.copyfile(origin/name, source/name)
     shutil.copyfile(SIM/'setup/simulator_config.json', source/'config.json')
-    shutil.copyfile(SAC/'config.json', source/'project_config.json')
+    variant = settings.get('experiment_variant')
+    shutil.copyfile(CODE/'config.json', source/'isaac_config.json')
     shutil.copyfile(CODE/'training_config.json', source/'isaac_training_config.json')
-    if settings['experiment_id'] in ('004', 'omni'):
+    if variant in WALK_EXPERIMENTS:
+        if variant != 'walk_lateral_random_vx':
+            shutil.copyfile(experiment_folder/'config.json', source/'experiment_config.json')
+    elif settings['experiment_id'] in ('004', 'omni'):
+        shutil.copyfile(SAC/'config.json', source/'project_config.json')
         source_id = settings['experiment_id']
         if source_id == 'omni':
             shutil.copyfile(experiment_directory('omni')/'config.json', source/'omni_config.json')
-            if settings.get('experiment_variant') in ('walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx'):
-                shutil.copyfile(experiment_directory('walk_only')/'config.json', source/'walk_config.json')
-                variant = settings['experiment_variant']
-                if variant not in ('walk_only', 'walk_lateral_random_vx'):
-                    shutil.copyfile(experiment_directory(variant)/'config.json', source/f'{variant}_config.json')
-            elif 'experiment_variant' in settings:
+            if variant:
                 shutil.copyfile(experiment_directory(settings['experiment_variant'])/'turn.json', source/'turn.json')
             source_id = '002'
         descriptor = experiment_directory('004') if source_id == '004' else SAC/'experiments'/source_id
@@ -83,6 +83,8 @@ def snapshot(folder, settings, asset, mode='check', *, config=None):
         shutil.copyfile(descriptor_file, source/'experiment_config.json')
         task_file = json.loads(descriptor_file.read_text(encoding='utf-8-sig')).get('training_config', 'training_config.json')
         shutil.copyfile(descriptor/task_file, source/'experiment_training_config.json')
+    else:
+        shutil.copyfile(SAC/'config.json', source/'project_config.json')
     if 'standing_ground' in settings:
         shutil.copyfile(SIM/'assets/ddpg_standing_pose.json', source/'ddpg_standing_pose.json')
         shutil.copyfile(settings['standing_ground'], source/'standing_ground.usda')
@@ -204,7 +206,9 @@ def main():
     if not dependency_status()['complete']:
         raise RuntimeError('Incomplete Isaac Lab dependencies; run Install Isaac Dependencies.cmd first')
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode',choices=('check','train','standing','smoke'),default='check')
+    parser.add_argument('--mode',choices=('check','train','standing','smoke','eval','visualize'),default='check')
+    parser.add_argument('--eval-run', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--scene-only', action='store_true', help='Display the static visualization scene without policy playback')
     parser.add_argument('--experiment')
     parser.add_argument('--learner-device', choices=('cpu', 'cuda:0'))
     resume_options = parser.add_mutually_exclusive_group()
@@ -217,6 +221,20 @@ def main():
     AppLauncher.add_app_launcher_args(parser)
     parser.set_defaults(device=None)
     args=parser.parse_args()
+    if args.scene_only and args.mode != 'visualize':
+        parser.error('--scene-only requires --mode visualize')
+    if args.mode == 'visualize':
+        if args.resume or args.continue_configured_run or args.experiment:
+            parser.error('Select the visualization model in visualization_config.json')
+        from visualization import launch_visualization
+        launch_visualization(args)
+        return
+    if args.mode == 'eval':
+        if args.resume or args.continue_configured_run or args.experiment:
+            parser.error('Select evaluation runs in eval_config.json')
+        from evaluation import launch_evaluation
+        launch_evaluation(args)
+        return
     config = (load_configuration(experiment=args.experiment) if args.mode == 'standing'
               else launch_configuration(args.experiment))
     settings = config['isaac']

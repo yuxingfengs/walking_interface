@@ -40,6 +40,25 @@ def relocated_path(value, project_root):
 
 def normalize_legacy_walk_config(old, cfg):
     """Match checkpoints predating the experiment-owned random forward schedule."""
+    old_revision = old.get('isaac', {}).get('physics_revision', 1)
+    if ('simulator_config_layout' not in old.get('project_layout', {})
+            and cfg.get('project_layout', {}).get('simulator_config_layout') == 2):
+        # Moving the walking servo into the simulator file changes its raw hash.
+        # The complete resolved physics, speed scale and task are still compared by restore().
+        old = dict(old, project_layout=dict(old['project_layout'], simulator_config_layout=2,
+                   config_sha256=cfg['project_layout']['config_sha256']))
+    if cfg.get('isaac', {}).get('physics_revision') == 4 and old_revision in (1, 2, 3):
+        from configuration import upgrade_legacy_physics
+        # The simulator JSON changed in this revision. Compare its resolved fields
+        # below after translating just the revised physics settings.
+        old = dict(old, isaac=upgrade_legacy_physics(old['isaac'], cfg['isaac']),
+                   project_layout=dict(old['project_layout'], config_sha256=cfg['project_layout']['config_sha256']))
+    # Shared walking defaults moved out of walk_only/config.json. Its byte hash
+    # changed; restore still compares the resolved servo, reward, budget and BC hash.
+    if (old.get('experiment_name') == 'walk_only' and
+            Path(old['budget_source']['path']).parent.name == 'walk_only' and
+            Path(cfg['budget_source']['path']).parent.name == 'walk_only'):
+        old = dict(old, budget_source=dict(old['budget_source'], sha256=cfg['budget_source']['sha256']))
     if old.get('experiment_name') != 'walk_lateral_random_vx':
         return old
     commands = old['training']['walk_commands']
@@ -148,7 +167,8 @@ def restore(checkpoint, cfg, folder, session=None):
     state = dict(next_step=step + 1, episode=int(row['episode']) + 1, falls=falls,
                  stages=(recovery or {}).get('stages', {'step': step}))
     metadata = dict(checkpoint=str(path), restored_steps=step, updates=agent.updates,
-                    replay='restored' if recovery is not None else 'empty',
+                    replay=('empty_after_physics_change' if physics_changed(saved, cfg)
+                            else 'restored' if recovery is not None else 'empty'),
                     replay_count=agent.replay.count,
                     rng='restored' if recovery is not None else 'reinitialized',
                     physics='new_episode', state=state)
@@ -157,6 +177,10 @@ def restore(checkpoint, cfg, folder, session=None):
         (session/'resume.json').write_text(record, encoding='utf-8')
     (folder/'resume.json').write_text(record, encoding='utf-8')
     return dict(agent=agent, state=state)
+
+
+def physics_changed(saved, cfg):
+    return saved['config'].get('isaac', {}).get('physics_revision', 1) != cfg.get('isaac', {}).get('physics_revision', 1)
 
 
 def restore_agent(agent, saved):
@@ -168,9 +192,10 @@ def restore_agent(agent, saved):
     recovery = saved.get('recovery')
     if recovery is not None:
         replay = agent.replay
-        for name in replay_arrays(replay):
-            getattr(replay, name)[:recovery['count']] = recovery['arrays'][name].numpy()
-        replay.count, replay.cursor = recovery['count'], recovery['cursor']
+        if not physics_changed(saved, agent.config):
+            for name in replay_arrays(replay):
+                getattr(replay, name)[:recovery['count']] = recovery['arrays'][name].numpy()
+            replay.count, replay.cursor = recovery['count'], recovery['cursor']
         replay.rng.bit_generator.state = recovery['replay_rng']
         agent.rng.bit_generator.state = recovery['agent_rng']
         torch.set_rng_state(recovery['torch_rng'])

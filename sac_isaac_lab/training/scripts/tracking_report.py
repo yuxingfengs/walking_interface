@@ -9,6 +9,7 @@ from pathlib import Path
 
 AXES = ('vx', 'vy', 'wz')
 WINDOW_SIZE = 1000
+DIRECTION_WINDOW_SIZE = 50_000
 EARLY_STEPS = 25_000
 LATE_STEPS = 10_000
 
@@ -60,6 +61,22 @@ class Window:
                     coverage=self.coverage, **dict(zip(AXES, (e/self.count for e in self.errors))))
 
 
+@dataclass
+class DirectionMean:
+    count: int = 0
+    commanded: float = 0.
+    actual: float = 0.
+
+    def add(self, commanded, actual):
+        self.count += 1
+        self.commanded += commanded
+        self.actual += actual
+
+    def record(self):
+        return dict(n=self.count, commanded=self.commanded / self.count,
+                    actual=self.actual / self.count, attainment=100 * self.actual / self.commanded)
+
+
 def coverage_label(task, target, random_forward, yaw_ramp):
     def interval(value, width):
         low = math.floor(round(value / width, 6)) * width
@@ -80,6 +97,7 @@ def build_report_data(rows, cfg, total):
     active, last_clock = {}, {}
     segments = defaultdict(list)
     windows = defaultdict(Window)
+    directions = defaultdict(lambda: defaultdict(DirectionMean))
     early, late = Window(), Window()
     compare = total >= EARLY_STEPS + LATE_STEPS
     seen = bytearray(total)
@@ -115,6 +133,11 @@ def build_report_data(rows, cfg, total):
             segments[robot].append(active.pop(robot).record())
         label = coverage_label(task, target, random_forward, yaw_ramp)
         windows[(step-1)//WINDOW_SIZE].add(target, actual, fell, reward, label)
+        direction_window = directions[(step-1)//DIRECTION_WINDOW_SIZE]
+        for axis, command, measured in zip(('vx', 'vy'), target, actual):
+            if command != 0:
+                key = ('+' if command > 0 else '-') + axis
+                direction_window[key].add(command, measured)
         if compare and step <= EARLY_STEPS:
             early.add(target, actual, fell, reward, label)
         elif compare and step > total - LATE_STEPS:
@@ -135,6 +158,10 @@ def build_report_data(rows, cfg, total):
                 reduction_pct=100 * (before-after) / before if before else None)
     return dict(experiment=cfg.get('experiment_name', cfg.get('experiment', 'SAC-Isaac')),
                 total=total, turn=has_turn, robots=dict(sorted(segments.items())), change=change,
+                direction_windows=[dict(start=i*DIRECTION_WINDOW_SIZE+1,
+                    end=min((i+1)*DIRECTION_WINDOW_SIZE, total),
+                    directions={key: mean.record() for key, mean in directions[i].items()})
+                    for i in sorted(directions)],
                 windows=[windows[i].record(i*WINDOW_SIZE+1) for i in sorted(windows)])
 
 

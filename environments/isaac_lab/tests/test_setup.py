@@ -11,6 +11,25 @@ from asset_contract import LEG_JOINTS, validate_urdf
 
 
 class IsaacSetupTests(unittest.TestCase):
+    def test_windows_gui_uses_local_d3d12_cache(self):
+        from unittest.mock import patch
+        from runtime_versions import D3D12_SHADER_EXTENSION, kit_arguments, warp_extension_path, warp_graph_path
+
+        with tempfile.TemporaryDirectory() as location, patch.object(sys, 'platform', 'win32'):
+            root = Path(location)
+            graph = warp_graph_path(root)
+            for extension in (warp_extension_path(root), graph):
+                (extension/'config').mkdir(parents=True)
+                (extension/'config/extension.toml').touch()
+            headless = kit_arguments({'headless': True}, root).split()
+            self.assertNotIn('--/app/vulkan=false', headless)
+            cache = graph.parent/D3D12_SHADER_EXTENSION/'config'
+            cache.mkdir(parents=True)
+            (cache/'extension.toml').touch()
+            gui = kit_arguments({'headless': False}, root).split()
+            self.assertIn('--/app/vulkan=false', gui)
+            self.assertIn(cache.parent.resolve().as_posix(), gui)
+
     def test_standard_kit_modes_use_the_installed_lab_extensions(self):
         import os
         import tomllib

@@ -1,5 +1,93 @@
 # SAC-Isaac Lab
 
+## NAO V6 leg position control in the Isaac walking experiments
+
+The Actor produces joint positions every 40 ms. Each simulated robot samples the latest position on a 12 ms LoLA communication clock and holds it between packets. PhysX integrates the model every 4 ms. Reset restores the selected robot's standing target and restarts its simulated packet clock. See the [LoLA timing documentation](https://doc.aldebaran.com/2-8/naoqi/lola/lola.html).
+
+The motor board's position response is approximated with an implicit position PD drive and a zero velocity reference. The initial gains are 80 N·m/rad and 2 N·m·s/rad from the project's standing model. These gains require calibration against V6 measurements. The simulated stiffness fraction scales the configured joint torque cap, following the documented current-limit behavior. The default fraction is 1.0. See the [walking actuator settings](../environments/isaac_lab/setup/simulator_config.json) and the [V6 actuator interface](https://doc.aldebaran.com/2-8/family/nao_technical/lola/actuator_sensor_names.html).
+
+## Run the saved SAC Actor on the Berlin United Webots NaoServer
+
+Download the [Berlin United Webots project](https://scm.cms.hu-berlin.de/berlinunited/tools/naoth-webots), open its `worlds/nao_robocup_single_Lola2020_01.wbt` and start the simulation. The world uses the `NaoServer` controller. Its Python interpreter must have `msgpack` installed. Webots can select the interpreter through the controller's `runtime.ini` (see its `runtime-template.ini`). In this walking repository, run `git lfs pull` to download the checkpoint weights before starting the Actor.
+
+From the project root, run the client in a Python environment with PyTorch and NumPy:
+
+```powershell
+& "$env:USERPROFILE\anaconda3\envs\webot\python.exe" .\sac_isaac_lab\runner\naoserver_actor.py --command 0.07756587 0 0 --seconds 5
+```
+
+The client defaults to port 1412 and `walk_lateral_random_vx/runs/train_20261123T024754Z_1f09e7/checkpoints/latest.pth`. Use `--run` and `--checkpoint` for another checkpoint with the same observation contract. Reload the world between trials to restore the initial pose. The client sends the saved standing pose during settling and calibrates the accelerometer and gyro over the final half second. It integrates every simulation tick, corrects the accelerometer's displacement for its mounting offset, and measures torso translation over each policy interval. The Actor receives body-frame IMU velocity. The GPS columns in the CSV provide an independent reference. This estimator assumes a stationary start and accumulates drift during motion.
+
+Logs go to `sac_isaac_lab/runtime/naoserver_actor/`. Rows correspond to policy decisions. Measured joint angles come from the incoming frame and targets apply to the following frames. The first GPS velocity is blank because it needs two policy frames. The client stops on the training tilt threshold or at the requested duration. The server-specific sensor mounting, foot-force proxy and joint layout are for this Webots world.
+
+## Parallel walking resets
+
+For `walk_lateral` and `walk_lateral_random_vx`, each robot resets at its own origin.
+The controller restores the standing joint targets, clears velocity and effort targets,
+and advances one control tick with the robot 10 cm above its configured spawn height.
+It then writes the standing pose and zero velocities again, 3 mm above the configured
+height so the foot collision boxes start clear of the floor. The configured settling
+period starts here. The Actor receives its first observation after settling.
+
+Walking peers continue taking one action per control tick. During the startup check,
+each robot can start its next trial as soon as it finishes its own reset. Robots that
+finish all trials return to standing while the remaining robots complete the check.
+
+## Policy Visualization
+
+Open `Visualize Policy.cmd` or run the following in Windows PowerShell.
+
+```powershell
+Set-Location 'F:\project\walking2_interface'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\sac_isaac_lab\launch.ps1 -Mode visualize
+```
+
+On Windows the viewer uses Direct3D 12. It refreshes the viewport after each completed episode reset and policy step. Edit [visualization_config.json](visualization_config.json) to select the model.
+
+| Field | Selection |
+|---|---|
+| `experiment` | Isaac experiment name, for example `walk_lateral_random_vx` |
+| `run` | Directory relative to the experiment's `runs/`, including its `config_<hash>/` prefix if present. `latest` follows the project's `latest_run.txt` pointer. |
+| `checkpoint` | `best_or_latest` prefers the newest evaluation batch containing a winning Actor, then the highest saved step in this run. `latest.pth` selects the highest step directly. A filename such as `step_00270000.pth` selects that exact checkpoint. |
+| Explicit Actor path | Set `checkpoint` to a run-relative path such as `evaluation/<batch>/best_actor.pth` or an absolute local file. Raw Actor state dictionaries use the selected run's network configuration. Select the matching run for its environment and input semantics. |
+| `initial_command` | Body-frame `vx`, `vy` (m/s) and heading rate `yaw_rate` (rad/s), within the saved environment's command ranges |
+| `num_envs`, `headless` | The viewer uses the single-robot Evaluation stepping interface. The default opens one robot in the GUI. Headless playback ends at the first fall or episode time limit. |
+
+In **NAO Policy Visualization**, drag the three sliders. The next policy action uses the updated observation. The controls remain available with telemetry disabled. **Reset episode** restores the saved initial pose, settles the robot, resets the episode counter and trail, and keeps the current command. After a fall or time limit, the viewer holds the last frame until reset. **Exit viewer** closes the app.
+
+The ground uses the Webots direction-disc convention. World +X is 0°, world +Y is 90°, and positive yaw turns counterclockwise viewed from above. Both axes, the 10° grid with 30° labels, the rings (0.5 m by default), the start marker, trajectory, heading, velocity arrows and telemetry have independent switches under `display`. The disc has a 2 m radius to match the existing Isaac 4 m ground-scale mesh. Its fixed origin is the post-settle root projection. Displacement is the planar distance from that origin.
+
+The green arrow projects the body command into the world XY plane using heading. The red arrow is the measured world XY displacement per control interval. Both use 3 m of arrow length per m/s. The yellow arrow above the robot shows heading. The cyan trail retains up to 8,192 points separated by at least 4 mm. Body actual velocities use the same full-attitude transform as Evaluation. Actual yaw rate uses wrapped heading differences. The separate world readout reports ground-plane velocity directly.
+
+Playback restores the saved Actor configuration and weights, runs its deterministic forward pass, and uses the project's Isaac environment with the checkpoint's physical settings. Reward scoring is skipped during playback so a planar policy can receive stand or yaw commands even when its training Reward only accepts walking at zero commanded yaw. Tracking outside the training distribution depends on the selected policy. Generated Kit state stays under `runtime/kit_state`. Viewer geometry and conversion files are local to `runtime/visualization/<session>/`.
+
+See the [verification report](tests/POLICY_VISUALIZATION.md) for the tested checkpoints and runtime coverage.
+
+## Planar Actor evaluation
+
+List one or more training run directories in `eval_config.json` under `runs`.
+Paths may be absolute or relative to `sac_isaac_lab`. From the repository root run
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\sac_isaac_lab\launch.ps1 -Mode eval
+```
+
+Each run uses its saved configuration and its own checkpoints in the final
+10,000 logged environment steps (end minus 10,000 excluded, end included).
+Latest and recovery aliases with the same step and Actor weights count once.
+With more than ten candidates, a common three-command screen (100 steps each,
+25 warm-up steps) ranks by completed commands, then by planar error.
+The top ten, or all candidates when there are fewer, receive the same ten
+held-out body-frame commands with zero yaw rate. Each command starts from reset.
+Falls count from step one. The score for a completed command is the Euclidean
+distance between its target and its mean measured body velocity on steps 51–200.
+The lowest mean error across ten completed commands wins. An exact tie favors
+the later checkpoint. All evaluations run headless with deterministic actions.
+
+Each run gets its own `evaluation/<batch>/report.md` and `results.json`.
+A qualifying run also gets `best_actor.pth`, containing Actor weights,
+architecture, configuration and source checkpoint identity.
+
 For `walk_lateral_random_vx`, **Start Training** initializes the actor from the expert policy in the Walk BC manifest. The critic, optimizers, and replay buffer start from scratch. **Continue Training** restores the model, optimizers, and step count from the selected checkpoint. Recovery checkpoints also restore the replay buffer.
 
 ## Where to find files
@@ -37,8 +125,11 @@ In this module's [config.json](config.json), `num_envs.walk_lateral_random_vx` a
 | File | Settings |
 |---|---|
 | [Omnidirectional walking experiment](experiments/training_trials/walk_lateral_random_vx/training.py) | Command hold duration in steps, range of random forward and backward speeds, and lateral velocity sequence |
-| [Base walking configuration](experiments/training_trials/walk_only/config.json) | Velocity tracking scales, physics substeps per action, joint servo settings, and BC manifest |
+| [Shared walking configuration](config.json) | Velocity tracking reward scale, task settings, and expert BC manifest |
+| [Isaac simulator configuration](../environments/isaac_lab/setup/simulator_config.json) | `walking` contains the physics substeps per action, servo gains, packet period, joint speed limits and motor speed scale |
 | [Shared Isaac training hyperparameters](training_config.json) | `seed`, learning rates, network settings, gamma, tau, and entropy parameters under `sac`, plus batch size, replay buffer capacity, and checkpoint interval under `training` |
+
+Walking experiments read their own command recipe and the module's `config.json` under `walking`. Keep shared task defaults there and experiment-specific commands in the owning directory. Loading, checkpoint migration, and snapshot creation must not read another experiment's configuration. The physics backend has its own [simulator settings](../environments/isaac_lab/setup/simulator_config.json). The shared BC Actor is selected by `walking.bc_manifest`.
 
 All seven Isaac experiments share the module's `training_config.json`. The parameter `sac.actor_lr` sets the shared actor learning rate, and the top-level `total_env_steps` sets the training budget for `walk_lateral_random_vx`. Each run preserves its shared settings in `source/isaac_training_config.json`.
 

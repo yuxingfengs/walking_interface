@@ -1,6 +1,7 @@
 """Independent walk trajectories sharing one PhysX articulation view and one SAC learner."""
 import csv
 import numpy as np
+from basewalk.fixed_cycle import online_stages
 from basewalk.phase_fall import PhaseFallBuffer
 from basewalk.runner import LOG_FIELDS, training_row
 from basewalk.sac import SAC
@@ -11,30 +12,35 @@ def check_batch(env, cfg, steps, folder):
     agent = SAC(cfg)
     samples = falls = 0
     max_hip = 0.
-    paths = []
-    for trial in range(cfg['isaac']['check_resets']):
-        batch = WalkBatch(env, [(1 + trial) * cfg['training']['walk_commands']['hold_steps']] * env.count, folder)
-        counts = [0] * env.count
-        while min(counts) < steps:
-            active = [i for i in sorted(batch.obs) if counts[i] < steps]
-            ends = []
-            for i, prev, nxt, reward, fell, trunc, info, phase in batch.tick(agent, active, False):
-                lane = batch.lanes[i]
-                np.testing.assert_array_equal(prev[5:8], info['command'])
-                np.testing.assert_array_equal(nxt[5:8], lane.command)
-                hip = abs(float(lane.q[0] - lane.q[6]))
-                if hip > cfg['isaac']['hip_tolerance_rad'] or not np.isfinite(reward):
-                    raise ValueError(f'Robot {i} failed physical feedback check')
-                max_hip = max(max_hip, hip)
-                counts[i] += 1
-                samples += 1
-                falls += int(fell)
-                if fell or trunc:
-                    ends.append(i)
-            if ends and cfg['isaac'].get('experiment_variant') == 'walk_lateral_random_vx':
-                break
-            batch.reset(ends)
-        paths.append(counts)
+    trials = cfg['isaac']['check_resets']
+    hold = cfg['training']['walk_commands']['hold_steps']
+    paths = [[0] * env.count for _ in range(trials)]
+    trial_by_robot = [0] * env.count
+    batch = WalkBatch(env, [hold] * env.count, folder)
+    while min(trial_by_robot) < trials or batch.history or batch.retry_at:
+        active = [i for i in sorted(batch.obs) if trial_by_robot[i] < trials]
+        ends = []
+        for i, prev, nxt, reward, fell, trunc, info, phase in batch.tick(agent, active, False):
+            lane = batch.lanes[i]
+            np.testing.assert_array_equal(prev[5:8], info['command'])
+            np.testing.assert_array_equal(nxt[5:8], lane.command)
+            hip = abs(float(lane.q[0] - lane.q[6]))
+            if hip > cfg['isaac']['hip_tolerance_rad'] or not np.isfinite(reward):
+                raise ValueError(f'Robot {i} failed physical feedback check')
+            max_hip = max(max_hip, hip)
+            trial = trial_by_robot[i]
+            paths[trial][i] += 1
+            samples += 1
+            falls += int(fell)
+            finished_trial = paths[trial][i] == steps
+            if finished_trial:
+                trial_by_robot[i] += 1
+                if trial_by_robot[i] < trials:
+                    clock = (1 + trial_by_robot[i]) * hold
+                    lane.persistent_fixed_cycle_stages = online_stages(cfg, {'step': clock, 'robot_index': i})
+            if fell or trunc or finished_trial:
+                ends.append(i)
+        batch.reset(ends)
     return dict(status='simulation_check_passed', num_envs=env.count, steps=samples,
                 steps_by_robot=paths, falls=falls, max_measured_hip_difference=max_hip,
                 optimizer_updates=0, training_started=False)

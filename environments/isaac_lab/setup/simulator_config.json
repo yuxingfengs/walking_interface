@@ -1,5 +1,18 @@
 {
   "backend": "isaac_lab_physx",
+  "physics_revision": 4,
+  "v6_leg_continuous_torque": {
+    "source": "https://doc.aldebaran.com/2-8/family/nao_technical/motors_naov6.html",
+    "motor_torque_mNm": 17.8,
+    "gear_ratio_by_joint": {
+      "HipYawPitch": 201.3,
+      "HipRoll": 201.3,
+      "HipPitch": 130.85,
+      "KneePitch": 130.85,
+      "AnklePitch": 130.85,
+      "AnkleRoll": 201.3
+    }
+  },
   "num_envs": 1,
   "headless": false,
   "asset": "assets/nao.urdf",
@@ -29,7 +42,7 @@
   "friction": 7.0,
   "hip_tolerance_rad": 0.03,
   "standing": {
-    "self_collisions": false,
+    "self_collisions": true,
     "solver_position_iterations": 48,
     "solver_velocity_iterations": 8,
     "leg_stiffness": 80.0,
@@ -37,5 +50,24 @@
     "hold_seconds": 30.0
   },
   "check_steps": 200,
-  "check_resets": 2
+  "check_resets": 2,
+  "walking": {
+    "physics_steps_per_action": 10,
+    "v6_position_servo": {
+      "command_period_s": 0.012,
+      "stiffness_fraction": 1.0,
+      "position_kp_Nm_per_rad": 80.0,
+      "velocity_kd_Nm_s_per_rad": 2.0,
+      "gain_source": "Uncalibrated PhysX position PD, initialized from project standing gains",
+      "velocity_limits_rad_s": {
+        "HipYawPitch": 4.16174,
+        "HipRoll": 4.16174,
+        "HipPitch": 6.40239,
+        "KneePitch": 6.40239,
+        "AnklePitch": 6.40239,
+        "AnkleRoll": 4.16174
+      }
+    },
+    "motor_velocity_scale": 0.8
+  }
 }

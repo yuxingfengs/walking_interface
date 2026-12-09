@@ -11,6 +11,15 @@ def _joints(urdf):
     return {joint.get('name'): joint for joint in robot.findall('joint')}
 
 
+def v6_leg_effort_limits(profile, names):
+    """Ideal joint-side continuous torque, with no gearbox loss or peak allowance."""
+    motor_nm = profile['motor_torque_mNm'] / 1000.
+    limits = {name: motor_nm * profile['gear_ratio_by_joint'][name[1:]] for name in names}
+    if not all(math.isfinite(value) and value > 0 for value in limits.values()):
+        raise ValueError('Invalid V6 leg torque or gear ratio')
+    return limits
+
+
 def derive_mimic_limits(urdf):
     """Return finite follower bounds implied by q_f = multiplier*q_m + offset."""
     joints = _joints(urdf)
