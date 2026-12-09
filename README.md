@@ -1,40 +1,120 @@
-# NAO 行走：保留 Replay 的 DDPG 实验
+# NAO walking and turning
 
-本分支仅保留训练出 **gs000330** 的完整实验 `replay_retained_half_noise_actor_decay`，不是只发布一个模型文件。其他实验工程已从 main 的当前目录树移除；Git 历史及其他远端分支不改写。
+This repository contains three independent training modules: [DDPG-Webots](ddpg_webots/README.md), [SAC-Webots](sac_webots/README.md), and [SAC-Isaac Lab](sac_isaac_lab/README.md). This guide takes you from a fresh Windows setup to running the [walk_lateral_random_vx experiment](sac_isaac_lab/experiments/training_trials/walk_lateral_random_vx/).
 
-## 保留内容
+The experiment trains NAO to walk in any direction on a plane. Each robot samples a forward or backward velocity `vx` between −0.11 and +0.11 m/s every 800 local control steps. Every 100 steps it advances through the lateral velocity sequence `vy` (0, +0.04, +0.08, +0.04, 0, −0.04, −0.08, −0.04 m/s). Combining the two commands produces diagonal motion while the target yaw rate stays at `wz = 0`.
 
-- 独立工程 `humanoid_walk_replay_retained/humanoid_sprint`：训练代码、配置、世界和纹理、Expert、BC输入模型。
-- 本实验56个候选Checkpoint、最终恢复Checkpoint、训练日志、训练报告、完整Evaluation及专项Expert比较。
-- 推荐速度模型 `ckpt_gs000330.pth`，最直模型 `ckpt_gs000250.pth`；同属这一次实验。
-- 固定历史baseline及直接上一版训练CSV只作为比较资料，不包含旧实验工程。
+## 1. Clone the repository and download the initial model
 
-## 实验设计
+Install Git and Git LFS, then run the following commands in Windows PowerShell. Run the remaining commands from the cloned repository.
 
-Critic无归一化，Critic LR全程1e-6；Actor LR前100000步1e-5、后100000步1e-6；探索噪声前半程0.002rad、后半程0；BC恢复保留Replay。27D Observation、10D Action，Replay容量2000。训练总预算200000环境步。
+```powershell
+git lfs install
+git clone --branch nao-gym-interface https://github.com/yuxingfengs/walking_interface.git walking2_interface
+Set-Location .\walking2_interface
+git lfs pull
+Test-Path '.\sac_isaac_lab\Start Training.cmd'
+```
 
-gs000330保存于102268环境步，它是完整Evaluation中最快的成功模型，并非最终训练模型。
+The last command should return `True`. If it returns `False`, ask the maintainer for the branch, commit, or project archive that contains the reorganized training modules.
 
-## 同条件独立比较
+**Each new run starts SAC training at step 0 with an actor pretrained by behavior cloning (BC) on expert walking demonstrations.** After running `git lfs pull`, check that the following directory contains `manifest.json` and the actor file it names.
 
-| 模型 | 到达时间/s | 带符号横向净偏移/cm | 绝对偏移/cm | 净前进/m | 成功 | 跌倒 |
-|---|---:|---:|---:|---:|---:|---:|
-| gs000330 | 110.64 | -35.10 | 35.10 | 10.0291 | 1/1 | 0/1 |
-| gs000250 | 115.00 | +29.55 | 29.55 | 10.0262 | 1/1 | 0/1 |
-| BC | 114.96 | +50.73 | 50.73 | 10.0217 | 1/1 | 0/1 |
-| 规则Expert | 115.20 | +49.66 | 49.66 | 10.0273 | 1/1 | 0/1 |
+```text
+sac_isaac_lab/assets/bc/webots_forward/
+```
 
-每组为相同起点、关闭噪声的一次测试，不能推出扰动下的稳定成功率。固定baseline终点为x4.5、本次为x5，不直接比较时间；直接上一版独立Evaluation缺失，仍待比较。
+The launcher checks the BC actor against the SHA-256 digest in the manifest. Continue restores the selected model and its training progress. To continue someone else's run, you need its checkpoint and original training log.
 
-[完整比较与轨迹](humanoid_walk_replay_retained/humanoid_sprint/experiments/replay_retained_half_noise_actor_decay/analysis/best_vs_expert_20260915T205920Z/REPORT.md)
+## 2. Install Isaac outside the repository
 
-## 运行
+These examples use `D:\Isaac\sim-5.0.0` for Isaac Sim and `D:\Isaac\nao-runtime` for the runtime environment. Substitute your own installation paths.
 
-1. 安装Webots和Python环境，需要PyTorch、NumPy、Matplotlib及测试/报告所需库。原实验使用Webots R2022b资源；切换仿真版本可能影响复现。
-2. 在 `humanoid_walk_replay_retained/humanoid_sprint/configs/project_config.py` 设置本机Webots executable和Python路径。它们不是可移植的软件安装路径。
-3. 复测gs330：进入工程目录，运行 `start_gs330_evaluation.cmd`。它从本地发布模型和当前配置建立新世界，不依赖历史记录中的原机器绝对路径；不训练，结果保存在 `.local_evaluation`。
-4. 重新训练：先修改 `experiment.name` 为新的名字，再运行 `start_training.cmd`。训练结束自动生成快速报告；训练后可单独运行 `start_evaluation.cmd` 做新实验完整评估。不要覆盖已发布实验目录。
+1. Use Windows with an NVIDIA GPU and driver supported by Isaac Sim 5.0, and install Git. Download **Isaac Sim 5.0.0 for Windows (standalone)** and extract it so that `python.bat`, `kit/`, and `site/` are directly inside the installation directory. The project uses **Isaac Lab v2.2.1 and Python 3.11**. [NVIDIA binary installation guide](https://isaac-sim.github.io/IsaacLab/v2.2.1/source/setup/installation/binaries_installation.html)
+2. Use the Python interpreter bundled with Isaac Sim to create an isolated environment and clone the matching Isaac Lab release. Run the first-time setup commands below in the same PowerShell window.
 
-`assets/actor_bc_heading27.pth` 是必须保留的BC输入。迁移时仅调整当前配置中的BC文件位置和报告baseline路径；原训练快照、历史报告里的机器绝对路径及hash保留作溯源。历史HTML/JSON含原机器路径，在线阅读请使用各目录的REPORT.md和相对资源；不要将历史快照原路径当作新机器可用路径。
+```powershell
+$simDir = 'D:\Isaac\sim-5.0.0'
+$runtimeDir = 'D:\Isaac\nao-runtime'
+New-Item -ItemType Directory -Force $runtimeDir | Out-Null
+git clone --branch v2.2.1 --depth 1 https://github.com/isaac-sim/IsaacLab.git "$runtimeDir\IsaacLab"
+& "$simDir\kit\python\python.exe" -m venv --without-pip --system-site-packages "$runtimeDir\python"
+$isaacPython = "$runtimeDir\python\Scripts\python.exe"
+[IO.File]::WriteAllText("$runtimeDir\python\Lib\site-packages\isaac_binary.pth", "$simDir\site")
+& $isaacPython -m pip --version
+& $isaacPython -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
 
-模型SHA256：`e467a02b77a2554761e2aa6222f67140b4cc8b1ca41a9a292da3400447f6e4d4`。
+For GPU training, the CUDA availability check should print `True`. The isolated environment loads Isaac Sim's Python modules and PyTorch through `isaac_binary.pth`.
+
+## 3. Configure the experiment
+
+### [Training launcher settings](sac_isaac_lab/config.json)
+
+| Setting | Purpose |
+|---|---|
+| `current_experiment` | Selects the experiment to launch. |
+| `continue_training.run` | Selects the run to resume. The default, `latest`, selects the run containing the current experiment's latest exported model. You can also specify `train_<id>` or `config_<hash>/train_<id>`. |
+| `continue_training.checkpoint` | With `latest` and `latest.pth`, Continue starts from the exported model. If you have already resumed that model locally, it selects the checkpoint with the highest saved step in the same training history. At the same step, it prefers `recovery_latest.pth` because it includes the replay buffer. To resume an earlier step, specify the run directory and the `step_*.pth` filename. Resuming requires the corresponding `training.csv`. |
+| `runtime_root`, `kit_state_root` | Set the external Isaac runtime directory and the directory for Kit user state, respectively. |
+| `sim_device`, `learner_device` | Select the devices for physics simulation and SAC network updates, respectively. |
+| `num_envs`, `headless` | Set the number of parallel robots per experiment and whether to hide the simulation window. |
+
+### [Isaac simulator settings](environments/isaac_lab/setup/simulator_config.json)
+
+| Setting | Purpose |
+|---|---|
+| `isaac_sim_path`, `isaac_lab_path` | Point to the Isaac Sim installation and the Isaac Lab source tree, respectively. |
+| `isaac_python` | Selects the Python interpreter for training and offline checks. Paths starting with `runtime/` are resolved relative to `runtime_root`. |
+| `asset`, `urdf_source`, `nao_meshes_path` | Point to the simulated NAO model, its source URDF, and the robot mesh directory, respectively. |
+
+### [Shared SAC training settings](sac_isaac_lab/training_config.json)
+
+| Setting | Purpose |
+|---|---|
+| `seed` | Sets the training random seed. |
+| `total_env_steps` | Sets the walking experiment's total training budget, counting environment steps across all parallel robots. |
+| `sac.actor_lr`, `sac.critic_lr` | Set the actor and critic learning rates, respectively. |
+| `training.batch_size`, `training.replay_size` | Set the number of transitions sampled per update and the replay buffer capacity. |
+| `training.checkpoint_every` | Sets the interval, in environment steps, between numbered checkpoints. |
+
+## 4. Install dependencies and verify the setup
+
+```powershell
+& '.\environments\isaac_lab\setup\Install Isaac Dependencies.cmd'
+& '.\sac_isaac_lab\Check Training.cmd'
+& '.\environments\isaac_lab\diagnostics\Check Isaac Runtime.cmd'
+```
+
+The first command installs the Isaac Lab core packages, h5py, the required Warp version, and the Kit extensions in the environment you created. The second checks the selected experiment's model, configuration, and assets. Look for `offline_contract_passed`, `runtime_ready: true`, and `asset_ready: true`. The third launches an empty Isaac scene and should report a `status` of `passed`. If NAO geometry is missing, restore the meshes in `environments/isaac_lab/assets/nao_meshes/` and the source URDF, then run `environments/isaac_lab/setup/Prepare NAO Asset.cmd`.
+
+## 5. Start training and open the report
+
+| Task | PowerShell command from the repository root |
+|---|---|
+| Start a new run with the experiment's initial model | `& '.\sac_isaac_lab\Start Training.cmd'` |
+| Resume a run | Select the run and checkpoint under `continue_training` in the module's `config.json`, then run `& '.\sac_isaac_lab\Continue Training.cmd'`. |
+
+To extend a completed run, increase `total_env_steps` in `sac_isaac_lab/training_config.json`. For example, to add 20,000 steps after step 260,000, set the total to 280,000 and run Continue. Recovery checkpoints validate the saved configuration. When moving a run to another computer, also check its absolute paths and assets.
+
+At the end of training, open the path printed after `SAC report:` to read the English report. Each new run uses the following layout.
+
+```text
+sac_isaac_lab/experiments/training_trials/walk_lateral_random_vx/
+  training.py                     Velocity commands and initial model selection
+  runs/config_<hash>/train_<id>/
+    effective_config.json         Configuration used for this run
+    training.csv                  Per-step training log
+    checkpoints/                  Model and recovery checkpoints
+    report/index.html             English report for viewing in a browser
+```
+
+## Other project directories
+
+| Directory | Contents |
+|---|---|
+| [environments/](environments/) | Webots and Isaac Lab simulation code, robot assets, setup tools, and diagnostics |
+| [sac_isaac_lab/runner/](sac_isaac_lab/runner/) and [training/](sac_isaac_lab/training/) | Isaac experiment configuration, launchers, parallel sampling, SAC, and reporting |
+| [DDPG-Webots experiments](ddpg_webots/experiments/README.md) | Experiment configurations, initialization assets, and launchers. See the selected experiment's `runs_root` for results. |
+| [SAC-Webots experiments](sac_webots/data/experiments/) | Experiment configurations, rewards, BC assets, and runs. Training starts from [sac_webots/](sac_webots/). |
+| [expert/](expert/) | Expert demonstrations and derived data |

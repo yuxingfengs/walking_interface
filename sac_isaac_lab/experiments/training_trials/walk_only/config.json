@@ -1,0 +1,10 @@
+{
+  "total_env_steps": 50000,
+  "hold_steps": 100,
+  "commands_m_s": [
+    [
+      0.0873257964849472,
+      0
+    ]
+  ]
+}

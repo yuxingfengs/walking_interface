@@ -1,2 +1,0 @@
-"""Webots runtime boundary."""
-
