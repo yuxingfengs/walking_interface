@@ -18,13 +18,14 @@ if not Path(__file__).with_name('runtime_versions.py').is_file():
 SAC = CODE/'source_tasks'
 ROOT = CODE.parent
 PROJECT_CONFIG = SAC / 'config.json'
-WALK_EXPERIMENTS = ('walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx')
+BATCH_WALKS = ('walk_lateral', 'walk_lateral_random_vx', 'walk_forward_random_vx')
+WALK_EXPERIMENTS = ('walk_only', 'walk_variable', *BATCH_WALKS)
 
 
 def experiment_directory(name, root=EXPERIMENTS):
     if name in ('omni', 'omni_step'):
         return root / 'poor_performance' / name
-    if name in ('004', 'walk_only', 'walk_variable', 'walk_lateral', 'walk_lateral_random_vx'):
+    if name in ('004', *WALK_EXPERIMENTS):
         return root / 'training_trials' / name
     raise KeyError(name)
 
@@ -67,6 +68,24 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def select_lateral_start(cfg, resume):
+    """Resolve the experiment-owned 50k export only for a fresh local launch."""
+    if resume or cfg.get('experiment_name') != 'walk_lateral_random_vx':
+        return
+    experiment = Path(cfg['project_layout']['experiment_folder'])
+    run = runpy.run_path(str(experiment/'training.py'))['start_model_run']
+    directory = experiment/'initial_models'/run
+    manifest_path = directory/'manifest.json'
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f'Waiting for the walk_lateral 50,000-step export: {manifest_path}')
+    record = read_json(manifest_path)
+    if (record['source_run'] != run or record['source_experiment'] != 'walk_lateral'
+            or record['env_steps'] != 50000 or record['checkpoint'] != 'step_00050000.pth'
+            or sha(directory/record['checkpoint']) != record['sha256']):
+        raise ValueError(f'Invalid lateral starting model: {manifest_path}')
+    cfg['initialization']['lateral_start'] = record
+
+
 def launch_configuration(experiment=None, options=None):
     if options is None:
         options = read_json(CODE/'config.json')
@@ -82,6 +101,14 @@ def launch_configuration(experiment=None, options=None):
         raise ValueError('headless must be boolean')
     settings.update(device=sim, learner_device=learner, headless=headless)
     return cfg
+
+
+def select_training_feedback(cfg, mode):
+    """Resolve the experiment's training feedback before hashing or snapshotting."""
+    env = cfg['environment']
+    if mode in ('train', 'smoke') and env.get('training_observation_source') == 'isaac_truth':
+        # IsaacTurn uses measured root displacement, gravity and body rates without the estimator.
+        env.pop('planar_velocity_estimator', None)
 
 
 def upgrade_legacy_physics(settings, target=None):
@@ -104,9 +131,9 @@ def upgrade_legacy_physics(settings, target=None):
             servo = copy.deepcopy(target['v6_position_servo'])
             decimation = target['decimation']
         else:
-            walk = target['walking']
+            walk = target.get('walking') or read_json(SIM/'setup/simulator_config.json')['walking']
             servo = copy.deepcopy(walk['v6_position_servo'])
-            decimation = walk['physics_steps_per_action']
+            decimation = walk.get('v6_physics_steps_per_action', 10)
         if 'velocity_limits_rad_s' in previous:
             servo['velocity_limits_rad_s'] = previous['velocity_limits_rad_s']
         else:
@@ -130,6 +157,9 @@ def simulator_settings(settings_path=None):
                 settings[key] = str((SIM/relative).resolve())
             else:
                 settings[key] = str((HERE/relative).resolve())
+    if sys.platform == 'linux':
+        settings.update(isaac_python=sys.executable, isaac_lab_path=os.getenv('ISAACLAB_PATH'),
+                        isaac_sim_path=os.getenv('ISAACSIM_PATH'))
     return settings
 
 
@@ -161,6 +191,10 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
         if walk_physics is None:
             # Simulator snapshots written before the walking section was centralized.
             walk_physics = read_json(SIM/'setup/simulator_config.json')['walking']
+            if 'v6_position_servo' in settings:
+                walk_physics.update(servo_profile='v6_position_servo',
+                                    v6_position_servo=settings['v6_position_servo'],
+                                    physics_steps_per_action=settings['decimation'])
         settings.update(experiment_variant=experiment, experiment_id='omni')
         common = public['walking']
         cfg = common['task']
@@ -206,6 +240,10 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
         else:
             budget_path = output_root/'config.json'
             walk = read_json(budget_path)
+        if 'training_observation_source' in walk:
+            if walk['training_observation_source'] not in ('isaac_truth', 'contact_imu'):
+                raise ValueError('Unknown training_observation_source')
+            cfg['environment']['training_observation_source'] = walk['training_observation_source']
         if type(walk['total_env_steps']) is not int or walk['total_env_steps'] < 1:
             raise ValueError('total_env_steps must be a positive integer')
         if 'vx_range_m_s' in walk:
@@ -214,12 +252,20 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
             settings['num_envs'] = walk['num_envs']
             if type(settings['num_envs']) is not int or settings['num_envs'] < 1:
                 raise ValueError('walk_lateral num_envs must be a positive integer')
+        profile = walk_physics.get('servo_profile', 'v6_position_servo')
         steps_per_action = walk_physics['physics_steps_per_action']
+        if profile == 'v6_position_servo' and 'webots_005' in walk_physics:
+            steps_per_action = walk_physics.get('v6_physics_steps_per_action', 10)
+        if profile == 'webots_v5_servo' and 'webots_005' in walk_physics:
+            settings['webots_005'] = walk_physics['webots_005']
+            settings['self_collisions'] = walk_physics['webots_005']['self_collisions']
         if type(steps_per_action) is not int or steps_per_action < 1:
             raise ValueError('Walk physics_steps_per_action must be a positive integer')
         settings['physics_dt'] = cfg['webots']['control_time_step_ms'] / (1000. * steps_per_action)
         settings['decimation'] = steps_per_action
-        settings['v6_position_servo'] = walk_physics['v6_position_servo']
+        if profile not in ('webots_v5_servo', 'v6_position_servo'):
+            raise ValueError(f'Unsupported walking servo profile: {profile}')
+        settings[profile] = walk_physics[profile]
         if not for_bc_fit:
             manifest_path = CODE / common['bc_manifest']
             manifest = read_json(manifest_path)
@@ -230,6 +276,11 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
                                          source_network_inputs=manifest['network_inputs'])
         cfg['training'].update(total_env_steps=walk['total_env_steps'], walk_commands={
             key: walk[key] for key in ('commands_m_s', 'hold_steps')})
+        if 'fixed_env_steps' in walk:
+            fixed_steps = walk['fixed_env_steps']
+            if type(fixed_steps) is not int or not 0 <= fixed_steps < walk['total_env_steps']:
+                raise ValueError('fixed_env_steps must be nonnegative and below the training budget')
+            cfg['training']['fixed_env_steps'] = fixed_steps
         if 'repeat_from_index' in walk:
             cfg['training']['walk_commands']['repeat_from_index'] = walk['repeat_from_index']
         scale = common['tracking_scale_m_s']
@@ -279,7 +330,7 @@ def load_configuration(settings_path=None, experiment=None, *, for_bc_fit=False,
             count = count.get(name, settings['num_envs'])
         if type(count) is not int or count < 1:
             raise ValueError('num_envs must be a positive integer')
-        if count > 1 and name not in ('walk_lateral', 'walk_lateral_random_vx'):
+        if count > 1 and name not in BATCH_WALKS:
             raise ValueError(f'{name} uses the single-robot trainer; set num_envs to 1')
         settings['num_envs'] = count
     online = hyperparameters['training']

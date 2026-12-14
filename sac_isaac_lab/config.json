@@ -1,5 +1,5 @@
 {
-  "current_experiment": "walk_lateral_random_vx",
+  "current_experiment": "walk_forward_random_vx",
   "continue_training": {
     "run": "latest",
     "checkpoint": "latest.pth"
@@ -8,6 +8,7 @@
   "kit_state_root": "runtime",
   "runtime_root": "F:/issac/nao-runtime",
   "num_envs": {
+    "walk_forward_random_vx": 32,
     "walk_lateral": 4,
     "walk_lateral_random_vx": 4
   },
@@ -25,6 +26,16 @@
       "environment": {
         "reset_mode": "isaac_state",
         "yaw_source": "isaac_truth",
+        "planar_velocity_estimator": {
+          "average_physics_samples": true,
+          "sample_period_s": 0.020,
+          "calibration_window_s": 0.5,
+          "subtract_gyro_bias": false,
+          "contact": {
+            "min_load_n": 3.0, "load_ramp_n": 10.0, "sole_roll_rate_rad_s": 1.0,
+            "slip_residual_m_s": 0.15, "disagreement_m_s": 0.06, "correction_time_s": 0.08
+          }
+        },
         "yaw_rate_scale": 1.0,
         "heading_kp": 1.0,
         "heading_max_rate": 0.11,

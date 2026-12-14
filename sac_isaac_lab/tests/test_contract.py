@@ -10,6 +10,35 @@ from configuration import CODE, SAC, SIM, launch_configuration, load_configurati
 
 
 class SingleRobotContractTests(unittest.TestCase):
+    def test_forward_truth_training_and_separate_sensor_check(self):
+        from main import snapshot
+        from configuration import select_training_feedback
+        cfg = launch_configuration('walk_forward_random_vx')
+        settings = cfg['isaac']
+        self.assertAlmostEqual(settings['physics_dt'], .004)
+        self.assertEqual(settings['decimation'], 10)
+        for mode in ('train', 'check'):
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                saved = snapshot(root, settings, Path(settings['asset']), mode, config=cfg)
+                sys.path.remove(str(root/'source'))
+                self.assertEqual('planar_velocity_estimator' in saved['environment'], mode == 'check')
+                self.assertEqual((root/'source/contact_imu').exists(), mode == 'check')
+        self.assertIn('planar_velocity_estimator', cfg['environment'])
+        select_training_feedback(cfg, 'train')
+        self.assertNotIn('planar_velocity_estimator', cfg['environment'])
+        control = launch_configuration('walk_only')
+        select_training_feedback(control, 'train')
+        self.assertIn('planar_velocity_estimator', control['environment'])
+
+    def test_webots_005_walking_scene(self):
+        cfg = load_configuration(experiment='walk_only')
+        settings = cfg['isaac']
+        self.assertFalse(settings['self_collisions'])
+        self.assertAlmostEqual(settings['physics_dt'] * settings['decimation'], .040)
+        self.assertEqual(settings['webots_005']['sole_size_m'], [.147, .089, .010])
+        self.assertEqual(settings['webots_v5_servo']['command_period_s'], .020)
+
     def test_walking_drive_and_timing_come_from_selected_simulator_config(self):
         public = read_json(CODE/'config.json')['walking']
         self.assertNotIn('v6_position_servo', public)
@@ -18,14 +47,16 @@ class SingleRobotContractTests(unittest.TestCase):
         sim = read_json(SIM/'setup/simulator_config.json')
         walk = sim['walking']
         walk.update(physics_steps_per_action=20, motor_velocity_scale=.7)
-        servo = walk['v6_position_servo']
-        servo.update(command_period_s=.010, position_kp_Nm_per_rad=65.)
+        self.assertEqual(walk['servo_profile'], 'webots_v5_servo')
+        servo = walk['webots_v5_servo']
+        servo.update(command_period_s=.010, position_gain_per_s=8.)
         servo['velocity_limits_rad_s']['KneePitch'] = 5.
         with tempfile.TemporaryDirectory() as loc:
             path = Path(loc)/'simulator_config.json'
             path.write_text(json.dumps(sim), encoding='utf-8')
             cfg = load_configuration(path, experiment='walk_lateral_random_vx')
-        self.assertEqual(cfg['isaac']['v6_position_servo'], servo)
+        self.assertEqual(cfg['isaac']['webots_v5_servo'], servo)
+        self.assertNotIn('v6_position_servo', cfg['isaac'])
         self.assertEqual(cfg['isaac']['decimation'], 20)
         self.assertAlmostEqual(cfg['isaac']['physics_dt'], .002)
         self.assertEqual(cfg['environment']['motor_velocity_scale'], .7)
@@ -59,16 +90,20 @@ class SingleRobotContractTests(unittest.TestCase):
                 sys.path.remove(str(folder/'source'))
                 self.assertEqual(cfg['experiment_name'], name)
 
-    def test_existing_walk_checkpoint_uses_same_packet_clock_as_new_training(self):
+    def test_legacy_walk_checkpoint_keeps_its_v6_packet_clock(self):
         from configuration import simulator_settings, upgrade_legacy_physics
         current = load_configuration(experiment='walk_lateral_random_vx')['isaac']
         legacy = dict(current, physics_revision=3, physics_dt=.005, decimation=8)
-        servo = legacy.pop('v6_position_servo')
+        legacy.pop('webots_v5_servo')
+        legacy.pop('webots_005')
+        servo = simulator_settings()['walking']['v6_position_servo']
         legacy['webots_leg_servo'] = dict(position_gain_per_s=10., physx_velocity_damping=7.,
                                          velocity_limits_rad_s=servo['velocity_limits_rad_s'])
         for target in (current, simulator_settings()):
             upgraded = upgrade_legacy_physics(legacy, target)
-            self.assertEqual(upgraded, current)
+            self.assertNotIn('webots_v5_servo', upgraded)
+            self.assertEqual(upgraded['v6_position_servo'], servo)
+            self.assertEqual(upgraded['physics_revision'], 4)
             self.assertAlmostEqual(upgraded['physics_dt'] * upgraded['decimation'], .040)
             self.assertAlmostEqual(servo['command_period_s'] / upgraded['physics_dt'], 3.)
         self.assertIn('webots_leg_servo', legacy)
@@ -218,7 +253,7 @@ class SingleRobotContractTests(unittest.TestCase):
 
     def test_falls_always_count_without_public_option(self):
         self.assertNotIn('online_count_fall_as_attempt', read_json(SAC/'config.json')['training'])
-        cfg = load_configuration()
+        cfg = load_configuration(experiment='003')
         self.assertNotIn('online_count_fall_as_attempt', cfg['training'])
         sys.path.insert(0, str(CODE/'training'))
         from basewalk.fixed_cycle import FixedCycleStages

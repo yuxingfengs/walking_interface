@@ -136,6 +136,10 @@ def restore(checkpoint, cfg, folder, session=None):
         webots['world_template'] = relocated_path(webots['world_template'], project_root)
         webots['python'] = cfg['source_webots']['python']
         old['source_webots'] = webots
+    # Continue carries the selected run's starting-model provenance without
+    # reopening its original transfer checkpoint.
+    if 'lateral_start' in old['initialization']:
+        cfg['initialization'].setdefault('lateral_start', old['initialization']['lateral_start'])
     if ({k: v for k, v in old.items() if k not in ignored} !=
             {k: v for k, v in cfg.items() if k not in ignored} or
             {k: v for k, v in old['initialization'].items() if k != 'actor_path'} !=

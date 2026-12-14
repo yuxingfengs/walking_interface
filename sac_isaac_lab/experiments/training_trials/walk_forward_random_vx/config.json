@@ -1,0 +1,8 @@
+{
+  "training_observation_source": "isaac_truth",
+  "total_env_steps": 200000,
+  "fixed_env_steps": 0,
+  "hold_steps": 100,
+  "commands_m_s": [[0.0873257964849472, 0.0]],
+  "vx_range_m_s": [0.02, 0.10]
+}

@@ -164,6 +164,9 @@ class ResetDiagnostics:
 class WalkBatch:
     def __init__(self, env, clocks, folder, mode='check'):
         self.env = env
+        # A check may control only the first robot in a larger PhysX scene.
+        if not (1 <= len(clocks) <= env.count) or (mode != 'check' and len(clocks) != env.count):
+            raise ValueError('Only a check batch can control a subset of the scene')
         self.origins = (env.scene.env_origins if env.count > 1 else
                         env.robot.data.default_root_state.new_zeros((1, 3)))
         self.lanes = [copy.copy(env) for _ in clocks]
@@ -179,7 +182,7 @@ class WalkBatch:
         for i, (lane, clock) in enumerate(zip(self.lanes, clocks)):
             lane.yaw_filter = copy.deepcopy(env.yaw_filter)
             lane.persistent_fixed_cycle_stages = online_stages(env.cfg, {'step': clock, 'robot_index': i})
-        self.reset(list(range(env.count)))
+        self.reset(list(range(len(self.lanes))))
 
     def isolate(self, i, reason, **details):
         settling = i in self.history
@@ -221,13 +224,16 @@ class WalkBatch:
             lane.last = np.zeros(12, np.float32)
             lane.qvel = np.zeros(12, np.float32)
             lane.yaw_filter.reset()
+            if env.imu is not None:
+                from contact_imu import PlanarVelocity
+                lane.velocity_estimator = PlanarVelocity(env.env['planar_velocity_estimator'])
             self.history[i] = []
             self.obs.pop(i, None)
 
     def tick(self, agent, active, explore):
         env = self.env
         self.interrupted.clear()
-        if len(self.retry_at) == env.count:
+        if len(self.retry_at) == len(self.lanes):
             time.sleep(max(0., min(self.retry_at.values()) - time.monotonic()))
         due = [i for i, deadline in self.retry_at.items() if deadline <= time.monotonic()]
         self.reset(due)
@@ -279,6 +285,8 @@ class WalkBatch:
                 continue
             history = self.history[i]
             history.append(forces[i])
+            if env.imu is not None:
+                self.lanes[i].velocity_estimator.window.extend(env.imu_samples[:, i])
             if len(history) == env.env['settle_steps']:
                 lane = self.lanes[i]
                 if lane._fell():
@@ -289,7 +297,15 @@ class WalkBatch:
                 if not np.isfinite(lane.qvel).all():
                     self.isolate(i, 'nonfinite joint velocity after settling')
                     continue
+                if env.settings.get('webots_005'):
+                    lane.qvel.fill(0.)
                 lane.support = SupportObservation(env.cfg['support_observation'], history)
+                if env.imu is not None:
+                    try:
+                        lane.policy_velocity = lane.velocity_estimator.calibrate(lane.q, lane.support.loads)
+                    except ValueError as exc:
+                        self.isolate(i, str(exc))
+                        continue
                 self.obs[i] = lane._obs()
                 self.diagnostics.finish(i, 'success')
                 del self.history[i]
@@ -307,6 +323,13 @@ class WalkBatch:
                 continue
             lane = self.lanes[i]
             lane.support.advance(forces[i])
+            if env.imu is not None:
+                loads = np.maximum(0., forces[i, :, 2] * lane.support.sign)
+                try:
+                    lane.policy_velocity = lane.velocity_estimator.advance(env.imu_samples[:, i], lane.q, loads)
+                except ValueError as exc:
+                    self.isolate(i, str(exc))
+                    continue
             delta = lane.yaw - old_yaw[i]
             wz = math.atan2(math.sin(delta), math.cos(delta)) / env.dt
             phases = lane.phase

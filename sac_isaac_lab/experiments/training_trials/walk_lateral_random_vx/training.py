@@ -4,6 +4,7 @@
 commands_m_s = [[0.0873257964849472, vy] for vy in (0., .04, .08, .04, 0., -.04, -.08, -.04)]
 hold_steps = 100
 vx_range_m_s = [-.11, .11]
+start_model_run = 'train_20261210T101002Z_83340ff2'
 
 
 def command_schedule(cfg, state=None):

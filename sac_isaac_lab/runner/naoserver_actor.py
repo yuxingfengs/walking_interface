@@ -18,10 +18,11 @@ except ImportError:
     from pip._vendor import msgpack  # Offline fallback for the project's Webots conda env.
 
 from nao_inertial_velocity import InertialVelocity
+from run_storage import selected_checkpoint
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RUN = (ROOT / 'experiments/training_trials/walk_lateral_random_vx/runs'
-               / 'train_20261123T024754Z_1f09e7')
+DEFAULT_RUN = (ROOT / 'experiments/training_trials/walk_lateral/runs'
+               / 'config_160698eeda46051d/train_20261210T105808Z_0dad3c65')
 WIRE = ('HeadYaw HeadPitch LShoulderPitch LShoulderRoll LElbowYaw LElbowRoll LWristYaw '
         'LHipYawPitch LHipRoll LHipPitch LKneePitch LAnklePitch LAnkleRoll RHipRoll '
         'RHipPitch RKneePitch RAnklePitch RAnkleRoll RShoulderPitch RShoulderRoll '
@@ -197,7 +198,7 @@ def run_episode(sock, actor, seconds, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, default=DEFAULT_RUN)
-    parser.add_argument('--checkpoint', default='latest.pth')
+    parser.add_argument('--checkpoint', help='Checkpoint filename; default: highest saved step in the run')
     parser.add_argument('--command', type=float, nargs=3, metavar=('VX', 'VY', 'WZ'), default=[.07756587, 0., 0.])
     parser.add_argument('--seconds', type=float, default=5.)
     parser.add_argument('--port', type=int, default=1412)
@@ -205,7 +206,18 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('--seconds must be finite and positive')
-    actor = WalkingActor(args.run.resolve(), args.checkpoint, np.asarray(args.command))
+    run = args.run.resolve()
+    checkpoint = args.checkpoint
+    if checkpoint is None:
+        folder = run / 'checkpoints'
+        candidates = [folder / 'recovery_latest.pth', folder / 'latest.pth']
+        candidates.extend(p for p in folder.glob('step_*.pth') if p.stem[5:].isdigit())
+        available = next((p for p in candidates if p.is_file()), None)
+        if available is None:
+            parser.error(f'No saved checkpoint in {folder}')
+        checkpoint = selected_checkpoint(run, available, follow_latest=True).name
+    print(f'Loading {run / "checkpoints" / checkpoint}', flush=True)
+    actor = WalkingActor(run, checkpoint, np.asarray(args.command))
     path = args.log or ROOT / 'runtime/naoserver_actor' / datetime.now().strftime('%Y%m%d_%H%M%S_%f.csv')
     with socket.create_connection(('127.0.0.1', args.port), timeout=10.) as sock:
         path.parent.mkdir(parents=True, exist_ok=True)

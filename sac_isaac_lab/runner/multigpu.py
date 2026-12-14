@@ -187,7 +187,7 @@ def main():
     args = parser.parse_args()
     import torch
     from main import sha
-    from configuration import HERE as project_root, checkpoint_path, load_configuration
+    from configuration import HERE as project_root, checkpoint_path, load_configuration, select_training_feedback
     from asset_contract import inspect_asset
     from runtime_versions import require_versions
     if args.resume:
@@ -197,6 +197,7 @@ def main():
     if not 1 <= n <= visible or args.timeout <= 0 or (args.steps is not None and args.steps < 1):
         parser.error(f'check GPU count (visible={visible}), steps and timeout')
     template = load_configuration(experiment=args.experiment)
+    select_training_feedback(template, 'train')
     settings = template['isaac']
     settings.update(headless=True, device='cuda:0')
     if sys.platform == 'linux':

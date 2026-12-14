@@ -8,15 +8,37 @@ from basewalk.sac import SAC
 from batched_environment import PhysicsTrace, ResetDiagnostics, WalkBatch
 
 
-def check_batch(env, cfg, steps, folder):
+def initial_agent(cfg, folder):
     agent = SAC(cfg)
+    lateral = cfg.get('initialization', {}).get('lateral_start')
+    if lateral:
+        import torch
+        from basewalk.omni_resume import restore_agent
+        from basewalk.sac import CONTRACT
+
+        saved = torch.load(folder/'source'/'lateral_start.pth', map_location='cpu', weights_only=True)
+        if (saved['kind'] != 'sac_turn_checkpoint_v1' or saved['contract'] != CONTRACT
+                or saved['config']['experiment_name'] != lateral['source_experiment']
+                or saved['config']['network_inputs'] != cfg['network_inputs']
+                or saved['env_steps'] != lateral['env_steps'] or 'recovery' in saved):
+            raise ValueError('Expected the numbered 50,000-step walk_lateral SAC checkpoint')
+        restore_agent(agent, saved)
+    return agent
+
+
+def check_batch(env, cfg, steps, folder, *, check_all=False):
+    """Trial robot 0 by default. Diagnostic callers can explicitly test every robot."""
+    agent = initial_agent(cfg, folder)
     samples = falls = 0
     max_hip = 0.
     trials = cfg['isaac']['check_resets']
     hold = cfg['training']['walk_commands']['hold_steps']
+    count = env.count if check_all else 1
+    print(f'Walking preflight: checking {count} of {env.count} robots '
+          f'({trials} trials x {steps} actions per robot)', flush=True)
     paths = [[0] * env.count for _ in range(trials)]
-    trial_by_robot = [0] * env.count
-    batch = WalkBatch(env, [hold] * env.count, folder)
+    trial_by_robot = [0] * count
+    batch = WalkBatch(env, [hold] * count, folder)
     while min(trial_by_robot) < trials or batch.history or batch.retry_at:
         active = [i for i in sorted(batch.obs) if trial_by_robot[i] < trials]
         ends = []
@@ -25,7 +47,13 @@ def check_batch(env, cfg, steps, folder):
             np.testing.assert_array_equal(prev[5:8], info['command'])
             np.testing.assert_array_equal(nxt[5:8], lane.command)
             hip = abs(float(lane.q[0] - lane.q[6]))
-            if hip > cfg['isaac']['hip_tolerance_rad'] or not np.isfinite(reward):
+            # Separate Webots drives share targets but can deflect independently.
+            if cfg['isaac'].get('webots_005'):
+                pair = env.targets[i, [env.ids[0], env.ids[6]]].detach().cpu().numpy()
+                np.testing.assert_allclose(pair, [pair[0]] * 2, atol=1e-6, rtol=0, equal_nan=False)
+            elif hip > cfg['isaac']['hip_tolerance_rad']:
+                raise ValueError(f'Robot {i} HipYawPitch tracking difference {hip:.4f} rad')
+            if not np.isfinite(hip) or not np.isfinite(reward):
                 raise ValueError(f'Robot {i} failed physical feedback check')
             max_hip = max(max_hip, hip)
             trial = trial_by_robot[i]
@@ -41,7 +69,8 @@ def check_batch(env, cfg, steps, folder):
             if fell or trunc or finished_trial:
                 ends.append(i)
         batch.reset(ends)
-    return dict(status='simulation_check_passed', num_envs=env.count, steps=samples,
+    return dict(status='simulation_check_passed', num_envs=env.count,
+                checked_env_ids=list(range(count)), steps=samples,
                 steps_by_robot=paths, falls=falls, max_measured_hip_difference=max_hip,
                 optimizer_updates=0, training_started=False)
 
@@ -60,18 +89,28 @@ class OrderedRows:
 
 
 def run_batch(env, cfg, folder, *, resume=None):
-    agent = resume['agent'] if resume else SAC(cfg)
+    agent = resume['agent'] if resume else initial_agent(cfg, folder)
     state = resume['state'] if resume else {}
     step = state.get('next_step', 1) - 1
     falls = state.get('falls', 0)
     clocks = [0] * env.count
+    fixed_steps = cfg['training'].get('fixed_env_steps')
+    fixed_counts = [0] * env.count
     next_episode = 1
     if resume:
         with (folder/'training.csv').open(newline='') as stream:
             for row in csv.DictReader(stream):
-                clocks[int(row['env_id'])] += 1
+                index = int(row['env_id'])
+                clocks[index] += 1
+                if fixed_steps and int(row['step']) <= fixed_steps:
+                    fixed_counts[index] += 1
                 next_episode = max(next_episode, int(row['episode']) + 1)
     batch = WalkBatch(env, clocks, folder, mode='train')
+    if fixed_steps and step >= fixed_steps:
+        for i, lane in enumerate(batch.lanes):
+            schedule = lane.persistent_fixed_cycle_stages
+            schedule.random_start = fixed_counts[i]
+            lane.command = schedule.command(0, 0)
     episodes = list(range(next_episode, next_episode + env.count))
     next_episode += env.count
     train = cfg['training']
@@ -86,7 +125,9 @@ def run_batch(env, cfg, folder, *, resume=None):
         rows = OrderedRows(writer, step + 1)
         while step < total:
             agent.schedule(step + 1)
-            active = sorted(batch.obs)[:total-step]
+            warming_up = fixed_steps is not None and step < fixed_steps
+            phase_end = min(total, fixed_steps) if warming_up else total
+            active = sorted(batch.obs)[:phase_end-step]
             ends = []
             for i, prev, nxt, reward, fell, trunc, info, phase in batch.tick(agent, active, True):
                 lane = batch.lanes[i]
@@ -120,6 +161,15 @@ def run_batch(env, cfg, folder, *, resume=None):
                 pending[i].flush(agent.replay, rows)
                 episodes[i] = next_episode
                 next_episode += 1
+            if warming_up and step == fixed_steps:
+                # Close the fixed-command trajectories before starting the new curriculum phase.
+                for i, lane in enumerate(batch.lanes):
+                    pending[i].flush(agent.replay, rows)
+                    schedule = lane.persistent_fixed_cycle_stages
+                    schedule.random_start = schedule.step
+                    episodes[i] = next_episode
+                    next_episode += 1
+                ends = [i for i in range(env.count) if i not in batch.retry_at]
             if step < total:
                 batch.reset(ends)
             stream.flush()

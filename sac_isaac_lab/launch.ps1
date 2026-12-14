@@ -1,5 +1,5 @@
 param([ValidateSet('offline','runtime','check','train','prepare','standing','smoke','eval','visualize')] [string] $Mode='offline',
-      [ValidatePattern('^([0-9]{3}|omni|omni_step|walk_only|walk_variable|walk_lateral|walk_lateral_random_vx)$')] [string] $Experiment,
+      [ValidatePattern('^([0-9]{3}|omni|omni_step|walk_only|walk_variable|walk_lateral|walk_lateral_random_vx|walk_forward_random_vx)$')] [string] $Experiment,
       [ValidateSet('baseline','foot_geometry','step_20ms','step_5ms','ddpg_settled')] [string] $StandingCase,
       [ValidateSet('height','timestep','ddpg')] [string] $StandingComparison='height',
       [guid] $StandingGroup,

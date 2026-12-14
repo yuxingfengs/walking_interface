@@ -45,6 +45,37 @@ class UprightResetError(RuntimeError):
     """The free-standing robot exceeded a configured fall threshold after settling."""
 
 
+def configure_webots_contacts(stage, roots, settings):
+    """Replace imported ankle colliders with the Webots 005 force pads before PhysX starts."""
+    from pxr import Gf, PhysxSchema
+    profile = settings['webots_005']
+    scene = next(p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene))
+    PhysxSchema.PhysxSceneAPI.Apply(scene).CreateBounceThresholdAttr(profile['bounce_threshold_m_s'])
+    x, y, z = profile['left_sole_center_m']
+    for root in roots:
+        hip = stage.GetPrimAtPath(root + '/joints/RHipYawPitch')
+        for schema in hip.GetAppliedSchemas():
+            if schema.startswith('PhysxMimicJointAPI:'):
+                hip.RemoveAPI(PhysxSchema.PhysxMimicJointAPI, schema.split(':')[1])
+        # The URDF importer omits the angular drive on mimic followers.
+        UsdPhysics.DriveAPI.Apply(hip, 'angular').CreateTypeAttr().Set('force')
+        for name, sign in zip(settings['feet'], (1, -1)):
+            ankle = stage.GetPrimAtPath(root + '/' + name)
+            for prim in Usd.PrimRange(ankle):
+                if prim.IsInstance():
+                    prim.SetInstanceable(False)
+            for prim in Usd.PrimRange(ankle):
+                if prim.HasAPI(UsdPhysics.CollisionAPI):
+                    UsdPhysics.CollisionAPI(prim).CreateCollisionEnabledAttr().Set(False)
+            pad = UsdGeom.Cube.Define(stage, str(ankle.GetPath()) + '/ForcePad')
+            pad.CreateSizeAttr(1.)
+            pad.AddTranslateOp().Set(Gf.Vec3d(x, sign*y, z))
+            pad.AddScaleOp().Set(Gf.Vec3f(*profile['sole_size_m']))
+            pad.CreatePurposeAttr('guide')
+            UsdPhysics.CollisionAPI.Apply(pad.GetPrim())
+            sim_utils.bind_physics_material(str(pad.GetPath()), '/World/Ground/physicsMaterial')
+
+
 class IsaacTurn:
     # One ordinary control tick here lets PhysX remove the old ground contacts.
     reset_clearance_m = 0.10
@@ -60,7 +91,9 @@ class IsaacTurn:
         self.phase = 0.
         self.persistent_fixed_cycle_stages = None
         self.render = not settings['headless']
+        self.webots_scene = settings.get('webots_005')
         material = sim_utils.RigidBodyMaterialCfg(static_friction=settings['friction'],
+                                                  restitution=settings.get('webots_005', {}).get('restitution', 0.),
                                                   dynamic_friction=settings['friction'])
         if 'standing_ground' in settings:
             plane = sim_utils.UsdFileCfg(usd_path=settings['standing_ground'])
@@ -97,24 +130,34 @@ class IsaacTurn:
         validate_initial_pose(joint_source, pose)
         finger_limits = derive_mimic_limits(joint_source)
         legs = '|'.join(JOINTS)
-        servo = settings.get('v6_position_servo')
+        webots = settings.get('webots_v5_servo')
+        servo = webots or settings.get('v6_position_servo')
+        self.webots_gain = None
         self.command_substeps = 0
-        driven = [j for j in JOINTS if j != 'RHipYawPitch']
+        driven = [j for j in JOINTS if self.webots_scene or j != 'RHipYawPitch']
         effort_limits = v6_leg_effort_limits(settings['v6_leg_continuous_torque'], driven)
         leg_drive = dict(stiffness=settings['leg_stiffness'], damping=settings['leg_damping'],
                          effort_limit_sim=effort_limits)
         if servo:
             ticks = servo['command_period_s'] / settings['physics_dt']
             if not math.isfinite(ticks) or ticks < 1 or not math.isclose(ticks, round(ticks)):
-                raise ValueError('The LoLA command period must contain a whole number of physics steps')
+                raise ValueError('The servo period must contain a whole number of physics steps')
             self.command_substeps = round(ticks)
-            fraction = servo['stiffness_fraction']
-            kp, kd = servo['position_kp_Nm_per_rad'], servo['velocity_kd_Nm_s_per_rad']
-            if not (0 <= fraction <= 1 and math.isfinite(kp) and kp > 0 and math.isfinite(kd) and kd >= 0):
-                raise ValueError('Invalid stiffness fraction or position servo gains')
-            # LoLA stiffness limits current. This model scales the configured joint torque budget.
-            effort_limits = {j: limit * fraction for j, limit in effort_limits.items()}
+            if webots:
+                self.webots_gain = webots['position_gain_per_s']
+                kp, kd = 0., webots['physx_velocity_damping_Nm_s_per_rad']
+                effort_limits = {j: webots['torque_limits_Nm'][j[1:]] for j in driven}
+                if not all(math.isfinite(x) and x > 0 for x in (self.webots_gain, kd, *effort_limits.values())):
+                    raise ValueError('Invalid Webots velocity servo gains or torque limits')
+            else:
+                fraction = servo['stiffness_fraction']
+                kp, kd = servo['position_kp_Nm_per_rad'], servo['velocity_kd_Nm_s_per_rad']
+                if not (0 <= fraction <= 1 and math.isfinite(kp) and kp > 0 and math.isfinite(kd) and kd >= 0):
+                    raise ValueError('Invalid stiffness fraction or position servo gains')
+                effort_limits = {j: limit * fraction for j, limit in effort_limits.items()}
             speed = {j: servo['velocity_limits_rad_s'][j[1:]] * self.env['motor_velocity_scale'] for j in JOINTS}
+            if not all(math.isfinite(v) and v > 0 for v in speed.values()):
+                raise ValueError('Invalid servo velocity limit')
             leg_drive.update(stiffness=kp, damping=kd, effort_limit_sim=effort_limits,
                              velocity_limit_sim={j: speed[j] for j in driven})
         self.count = settings['num_envs']
@@ -136,11 +179,14 @@ class IsaacTurn:
         robot_cfg = ArticulationCfg(prim_path=robot_path, spawn=spawn,
             init_state=ArticulationCfg.InitialStateCfg(pos=(0.,0.,settings['spawn_height']),joint_pos=pose),
             actuators={'legs':ImplicitActuatorCfg(joint_names_expr=driven, **leg_drive),
-                # The source URDF couples the right hip to the driven left hip.
-                'follower':ImplicitActuatorCfg(joint_names_expr=['RHipYawPitch'],stiffness=0.,damping=0.),
                 'upper':ImplicitActuatorCfg(joint_names_expr=['(?!(?:'+legs+')$).*'],
                 stiffness=settings['other_stiffness'],damping=settings['other_damping'])})
+        if not self.webots_scene:
+            robot_cfg.actuators['follower'] = ImplicitActuatorCfg(
+                joint_names_expr=['RHipYawPitch'], stiffness=0., damping=0.)
         self.robot = Articulation(robot_cfg)
+        if self.webots_scene:
+            configure_webots_contacts(sim.stage, roots, settings)
         if settings.get('self_collisions', True):
             for path in roots:
                 filter_joint_housings(sim.stage, path)
@@ -154,12 +200,12 @@ class IsaacTurn:
         initialization_file.write_text(json.dumps(initialization_record,indent=2),encoding='utf-8')
         prims = list(Usd.PrimRange(sim.stage.GetPrimAtPath(roots[0])))
         hips = [p for p in prims if p.GetName() == 'RHipYawPitch' and p.IsA(UsdPhysics.RevoluteJoint)]
-        hip_record = dict(expected='physical_mimic_1_to_1',
+        hip_record = dict(expected='paired_position_targets' if self.webots_scene else 'physical_mimic_1_to_1',
                           joints=[dict(path=str(p.GetPath()), schemas=p.GetAppliedSchemas(),
                                        authored_schemas=str(p.GetMetadata('apiSchemas'))) for p in hips])
         (cache.parent/'hip_import.json').write_text(json.dumps(hip_record,indent=2),encoding='utf-8')
-        if len(hips) != 1 or not any('MimicJointAPI' in api for api in hips[0].GetAppliedSchemas()):
-            raise ValueError('The right hip requires a physical PhysX mimic constraint. '
+        if len(hips) != 1 or any('MimicJointAPI' in api for api in hips[0].GetAppliedSchemas()) == bool(self.webots_scene):
+            raise ValueError('The right hip coupling does not match the configured profile. '
                              'See hip_import.json for imported joint/schema details.')
         self.feet = []
         ground_shapes = [str(p.GetPath()) for p in Usd.PrimRange(sim.stage.GetPrimAtPath('/World/Ground'),
@@ -174,6 +220,21 @@ class IsaacTurn:
             self.feet.append(ContactSensor(ContactSensorCfg(
                 prim_path=str(matches[0].GetPath()).replace(roots[0], robot_path, 1),
                 filter_prim_paths_expr=ground_shapes)))
+        self.imu = None
+        estimator = self.env.get('planar_velocity_estimator')
+        if estimator:
+            from isaaclab.sensors import Imu, ImuCfg
+            from contact_imu import SENSOR_POSITION
+            self.imu_period = estimator['sample_period_s']
+            ratio = self.imu_period / settings['physics_dt']
+            self.imu_stride = round(ratio)
+            if self.imu_stride < 1 or not math.isclose(ratio, self.imu_stride) or settings['decimation'] % self.imu_stride:
+                raise ValueError('IMU samples must align with physics and Actor steps')
+            self.imu_window = self.imu_stride if estimator.get('average_physics_samples', False) else 1
+            self.imu_read_stride = self.imu_stride // self.imu_window
+            self.imu_read_dt = self.imu_read_stride * settings['physics_dt']
+            self.imu = Imu(ImuCfg(prim_path=robot_path + '/base_link',
+                                  offset=ImuCfg.OffsetCfg(pos=tuple(map(float, SENSOR_POSITION)))))
         sim.reset()
         if not self.robot.is_initialized:
             raise RuntimeError('NAO PhysX articulation initialization failed; see the Kit log')
@@ -183,6 +244,8 @@ class IsaacTurn:
             raise ValueError('PhysX articulation count differs from configured environment count')
         if self.robot.is_fixed_base:
             raise ValueError('NAO requires a floating base')
+        if self.webots_scene and 'PhysicsDriveAPI:angular' not in hips[0].GetAppliedSchemas():
+            raise ValueError('Webots 005 requires a separate right HipYawPitch angular drive')
         self.ids, names = self.robot.find_joints(list(JOINTS), preserve_order=True)
         if tuple(names)!=JOINTS:
             raise ValueError('NAO leg joint contract mismatch: '+str(names))
@@ -195,6 +258,9 @@ class IsaacTurn:
         if servo:
             speeds = self.robot.data.joint_vel_limits.new_tensor([[speed[j] for j in JOINTS]])
             self.servo_ids = [self.ids[i] for i, j in enumerate(JOINTS) if j in driven]
+            if webots:
+                self.servo_speeds = speeds[:, [i for i, j in enumerate(JOINTS) if j in driven]]
+                self.held_velocities = torch.zeros_like(self.robot.data.joint_pos[:, self.servo_ids])
         else:
             speeds=self.robot.data.joint_vel_limits[:,self.ids]*self.env['motor_velocity_scale']
         self.robot.write_joint_velocity_limit_to_sim(speeds.expand(self.count, -1).contiguous(),joint_ids=self.ids)
@@ -213,6 +279,7 @@ class IsaacTurn:
                 sim.set_camera_view(eye=(x+1.2, y+1.2, .85), target=(x, y, .23))
 
     def _advance_physics(self, trace=None):
+        samples = []
         if not self.command_substeps:
             self.robot.set_joint_position_target(self.targets)
         accumulated = self.targets.new_zeros((self.count, len(self.feet), 3))
@@ -220,19 +287,38 @@ class IsaacTurn:
             trace(0, None)
         for substep in range(1, self.settings['decimation'] + 1):
             if self.command_substeps:
-                # Each independent robot receives the latest position packet on its own LoLA clock.
+                # Sample the leg command on each robot's own servo clock.
                 self.held_positions = torch.where(self.command_phase == 0, self.targets, self.held_positions)
                 self.robot.set_joint_position_target(self.held_positions)
+                if self.webots_gain is not None:
+                    error = self.held_positions[:, self.servo_ids] - self.robot.data.joint_pos[:, self.servo_ids]
+                    velocity = torch.clamp(self.webots_gain * error, -self.servo_speeds, self.servo_speeds)
+                    self.held_velocities = torch.where(self.command_phase == 0, velocity, self.held_velocities)
+                    self.robot.set_joint_velocity_target(self.held_velocities, joint_ids=self.servo_ids)
                 self.command_phase.add_(1).remainder_(self.command_substeps)
             self.robot.write_data_to_sim()
             self.sim.step(render=self.render)
             self.robot.update(self.settings['physics_dt'])
+            if self.imu is not None and substep % self.imu_read_stride == 0:
+                # Isaac Lab differences linear velocity using the elapsed time between reads.
+                self.imu.update(self.imu_read_dt)
+                sample = self.imu.data
+                samples.append(torch.cat((sample.lin_acc_b, sample.ang_vel_b), dim=1))
             for index, foot in enumerate(self.feet):
                 foot.update(self.settings['physics_dt'])
-                accumulated[:, index] += foot.data.force_matrix_w[:, 0].sum(dim=1)
+                force = foot.data.force_matrix_w[:, 0].sum(dim=1)
+                if self.webots_scene:
+                    accumulated[:, index] = force
+                else:
+                    accumulated[:, index] += force
             if trace is not None:
                 trace(substep, self.held_positions[:, self.servo_ids] if self.command_substeps else None)
-        return accumulated / self.settings['decimation']
+        if samples:
+            self.imu_samples = host(torch.stack(samples))
+            if self.imu_window > 1:
+                from contact_imu import average_imu_samples
+                self.imu_samples = average_imu_samples(self.imu_samples, self.imu_window)
+        return accumulated if self.webots_scene else accumulated / self.settings['decimation']
 
     def _advance(self):
         return host(self._advance_physics()[0])
@@ -254,11 +340,15 @@ class IsaacTurn:
         if self.command_substeps:
             self.held_positions[ids] = q
             self.command_phase[ids] = 0
+            if self.webots_gain is not None:
+                self.held_velocities[ids] = 0
         robot.set_joint_position_target(q, env_ids=ids)
         robot.set_joint_velocity_target(zero, env_ids=ids)
         robot.set_joint_effort_target(zero, env_ids=ids)
         for sensor in self.feet:
             sensor.reset(ids)
+        if self.imu is not None:
+            self.imu.reset(ids)
 
     def _read(self):
         data=self.robot.data
@@ -277,13 +367,21 @@ class IsaacTurn:
 
     def _obs(self):
         base=observation(self.gravity,self.gyro[:2],self.command,self.phase,self.q,self.qvel,
-            self.last,self.env,yaw_rate=self.velocity[2],body_velocity=self.velocity[:2],
+            self.last,self.env,yaw_rate=self.velocity[2],
+            body_velocity=self.policy_velocity if self.imu is not None else self.velocity[:2],
             support_load_difference=self.support.value)
         scale=self.env['yaw_rate_scale']
+        actor_gyro_z = self.actor_gyro_z
+        if self.webots_scene and self.imu is not None:
+            imu = self.velocity_estimator.imu
+            base[:3] = imu.projected_gravity
+            base[3:5] = imu.last_rate[:2]
+            actor_gyro_z = float(imu.last_rate[2])
+            base[46] = actor_gyro_z * scale  # InertialWalk mirrors the calibrated rate in slots 46 and 50.
         key = self.yaw_filter.command_key(self.command, 0)
         valid=self.yaw_filter.key == key and np.linalg.norm(self.command[:2]) <= 1e-8
         ema=self.yaw_filter.value[2] if valid else 0.
-        return np.r_[base,self.actor_gyro_z*scale,ema*scale,float(valid),0.,0.].astype(np.float32)
+        return np.r_[base,actor_gyro_z*scale,ema*scale,float(valid),0.,0.].astype(np.float32)
 
     def _fell(self):
         return bool(self.pos[2]-self.env['floor_z']<self.env['fall_height'] or
@@ -321,12 +419,17 @@ class IsaacTurn:
         else:
             self.write_reset_pose(ids, 0.)
         history=[]
+        if self.imu is not None:
+            from contact_imu import PlanarVelocity
+            self.velocity_estimator = PlanarVelocity(self.env['planar_velocity_estimator'])
         if observe_settle is not None:
             self._read()
             observe_settle(0, None)
         for step in range(1, self.env['settle_steps'] + 1):
             forces = self._advance()
             history.append(forces)
+            if self.imu is not None:
+                self.velocity_estimator.window.extend(self.imu_samples[:, 0])
             if observe_settle is not None:
                 self._read()
                 observe_settle(step, forces)
@@ -336,17 +439,28 @@ class IsaacTurn:
             raise UprightResetError(f'NAO failed unsupported upright reset '
                                    f'(root z={self.pos[2]:.5f} m, tilt={tilt:.2f} deg)')
         self.support=SupportObservation(self.cfg['support_observation'],history)
+        if self.imu is not None:
+            try:
+                self.policy_velocity = self.velocity_estimator.calibrate(self.q, self.support.loads)
+            except ValueError as exc:
+                raise UprightResetError(str(exc)) from exc
         self.qvel = host(self.robot.data.joint_vel[0, self.ids])
         if not np.isfinite(self.qvel).all():
             raise FloatingPointError('Nonfinite joint velocity after settling')
+        if self.webots_scene:
+            self.qvel.fill(0.)
         return self._obs()
 
     def step(self,action):
         qtarget,executed=joint_targets(action,self.env['action_scale'],self.lower,self.upper)
         self.targets[:,self.ids]=torch.as_tensor(qtarget,device=self.sim.device)
         old_pos,old_yaw,old_q=self.pos.copy(),self.yaw,self.q.copy()
-        self.support.advance(self._advance())
+        forces = self._advance()
+        self.support.advance(forces)
         quat=self._read()
+        if self.imu is not None:
+            loads = np.maximum(0., forces[:, 2] * self.support.sign)
+            self.policy_velocity = self.velocity_estimator.advance(self.imu_samples[:, 0], self.q, loads)
         world_vel=torch.as_tensor((self.pos-old_pos)/self.dt,device=quat.device,dtype=quat.dtype)[None]
         linear=host(quat_apply_inverse(quat,world_vel)[0])
         wz=math.atan2(math.sin(self.yaw-old_yaw),math.cos(self.yaw-old_yaw))/self.dt

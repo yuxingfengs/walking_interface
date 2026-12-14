@@ -13,8 +13,9 @@ import shutil
 import sys
 import uuid
 
-from configuration import CODE, HERE, SAC, SIM, WALK_EXPERIMENTS, checkpoint_path, experiment_directory, launch_configuration, load_configuration
+from configuration import BATCH_WALKS, CODE, HERE, SAC, SIM, WALK_EXPERIMENTS, checkpoint_path, experiment_directory, launch_configuration, load_configuration
 from asset_contract import inspect_asset
+from configuration import select_training_feedback
 from runtime_versions import require_versions, kit_arguments, dependency_status, project_experience
 
 
@@ -25,13 +26,14 @@ def sha(path):
 def snapshot(folder, settings, asset, mode='check', *, config=None):
     cfg = (deepcopy(config) if config is not None else
            load_configuration(experiment=settings.get('experiment_variant', settings['experiment_id'])))
+    select_training_feedback(cfg, mode)
     if mode == 'standing':
         control_dt = settings['physics_dt'] * settings['decimation']
         hold = settings['standing']['hold_seconds']
         if not math.isfinite(hold) or hold <= 0:
             raise ValueError('Standing hold_seconds must be finite and positive')
         cfg['environment']['settle_steps'] = math.ceil(hold / control_dt)
-    if mode == 'smoke' and settings.get('experiment_variant') in ('walk_lateral', 'walk_lateral_random_vx'):
+    if mode == 'smoke' and settings.get('experiment_variant') in BATCH_WALKS:
         total = cfg['sac']['learning_starts'] + cfg['training']['batch_size']
         cfg['training']['total_env_steps'] = total
         cfg['budget_source'].update(effective_budget=total, purpose='batched_optimizer_check')
@@ -53,6 +55,8 @@ def snapshot(folder, settings, asset, mode='check', *, config=None):
         for name in ('walk_ground_scale.usda', 'walk_ground_scale.png'):
             shutil.copyfile(SIM/'assets'/name, source/'assets'/name)
     shutil.copytree(CODE/'training/basewalk',source/'basewalk',ignore=shutil.ignore_patterns('__pycache__'))
+    if cfg['environment'].get('planar_velocity_estimator'):
+        shutil.copytree(SIM/'contact_imu', source/'contact_imu', ignore=shutil.ignore_patterns('__pycache__'))
     sources = {
         SIM: ('environment.py', 'batched_environment.py', 'asset_contract.py', 'joint_initialization.py',
               'runtime_versions.py', 'standing_check.py'),
@@ -102,6 +106,13 @@ def snapshot(folder, settings, asset, mode='check', *, config=None):
         if sha(actor)!=init['sha256']:
             raise ValueError('BC checkpoint changed during snapshot')
         init['actor_path']=str(actor)
+    lateral = cfg['initialization'].get('lateral_start')
+    if lateral:
+        original = experiment_folder/'initial_models'/lateral['source_run']/lateral['checkpoint']
+        copied = source/'lateral_start.pth'
+        shutil.copyfile(original, copied)
+        if sha(copied) != lateral['sha256']:
+            raise ValueError('Lateral SAC checkpoint changed during snapshot')
     record=asset.with_name('asset_manifest.json')
     if record.exists():
         shutil.copyfile(record,source/'asset_manifest.json')
@@ -185,7 +196,12 @@ def preflight(env, cfg, steps, folder):
                     hip_difference=hip_difference, attempts=stages.state().get('cycles'),
                     ramp_step=state.get('ramp_step'), fell=fell, truncated=truncated))
                 stream.flush()
-                if hip_difference > cfg['isaac']['hip_tolerance_rad']:
+                if not np.isfinite(hip_difference):
+                    raise ValueError('Nonfinite HipYawPitch feedback')
+                if cfg['isaac'].get('webots_005'):
+                    pair = env.targets[0, [env.ids[0], env.ids[6]]].detach().cpu().numpy()
+                    np.testing.assert_allclose(pair, [pair[0]] * 2, atol=1e-6, rtol=0, equal_nan=False)
+                elif hip_difference > cfg['isaac']['hip_tolerance_rad']:
                     raise ValueError(f'HipYawPitch tracking difference {hip_difference:.4f} rad')
                 if fell or truncated:
                     if ramp or omni or walk:
@@ -237,6 +253,7 @@ def main():
         return
     config = (load_configuration(experiment=args.experiment) if args.mode == 'standing'
               else launch_configuration(args.experiment))
+    select_training_feedback(config, args.mode)
     settings = config['isaac']
     args.device = args.device or settings['device']
     if (args.resume or args.continue_configured_run) and args.mode != 'train':
@@ -249,8 +266,11 @@ def main():
         follow_latest = selector['run'] == 'latest' and selector.get('checkpoint', 'latest.pth') == 'latest.pth'
     if args.resume:
         args.resume = checkpoint_path(args.resume, HERE)
+    if args.mode in ('train', 'check', 'smoke'):
+        from configuration import select_lateral_start
+        select_lateral_start(config, args.resume)
     installed_versions = require_versions(settings)
-    if args.mode == 'smoke' and settings['experiment_id'] != '004' and settings.get('experiment_variant') not in ('walk_lateral', 'walk_lateral_random_vx'):
+    if args.mode == 'smoke' and settings['experiment_id'] != '004' and settings.get('experiment_variant') not in BATCH_WALKS:
         parser.error('smoke requires experiment 004 or walk_lateral')
     if args.mode == 'standing':
         settings['num_envs'] = 1
@@ -262,7 +282,7 @@ def main():
     settings['headless'] = args.headless
     if 'standing_ground' in settings and not args.headless and args.rendering_mode is None:
         args.rendering_mode = 'performance'
-    args.kit_args = (args.kit_args + ' ' + kit_arguments(settings, HERE)).strip()
+    args.kit_args = (args.kit_args + ' ' + kit_arguments(settings, HERE, native_warp=sys.platform == 'linux')).strip()
     settings['device']=args.device
     if args.learner_device:
         settings['learner_device'] = args.learner_device
@@ -340,7 +360,7 @@ def execute(args, settings, asset, asset_check, installed_versions, folder, sess
                         print('Standing viewport:', image, flush=True)
             return
         check_fn = preflight
-        if settings.get('experiment_variant') in ('walk_lateral', 'walk_lateral_random_vx'):
+        if settings.get('experiment_variant') in BATCH_WALKS:
             from walk_batch import check_batch, run_batch
             check_fn, run = check_batch, run_batch
         check=check_fn(env,cfg,settings['check_steps'],attempt)

@@ -1,10 +1,25 @@
 # SAC-Isaac Lab
 
-## NAO V6 leg position control in the Isaac walking experiments
+## Leg position control in the Isaac walking experiments
 
-The Actor produces joint positions every 40 ms. Each simulated robot samples the latest position on a 12 ms LoLA communication clock and holds it between packets. PhysX integrates the model every 4 ms. Reset restores the selected robot's standing target and restarts its simulated packet clock. See the [LoLA timing documentation](https://doc.aldebaran.com/2-8/naoqi/lola/lola.html).
+Fresh walking configurations select the Webots V5 leg motor profile. Every 20 ms the controller multiplies the position error by 10 s⁻¹ and clips the target velocity to 80% of the joint model's maximum speed. A torque-limited PhysX velocity drive holds that target over five 4 ms physics steps. The Actor supplies angles every 40 ms. Reset clears the selected robot's held velocity and restarts its servo clock.
 
-The motor board's position response is approximated with an implicit position PD drive and a zero velocity reference. The initial gains are 80 N·m/rad and 2 N·m·s/rad from the project's standing model. These gains require calibration against V6 measurements. The simulated stiffness fraction scales the configured joint torque cap, following the documented current-limit behavior. The default fraction is 1.0. See the [walking actuator settings](../environments/isaac_lab/setup/simulator_config.json) and the [V6 actuator interface](https://doc.aldebaran.com/2-8/family/nao_technical/lola/actuator_sensor_names.html).
+The walking.webots_005 section mirrors the saved 005 scene. It disables self-collision, replaces ankle collision shapes with mirrored sole boxes, and uses the last contact sample at the Actor boundary. The IMU estimator supplies gravity, angular rates and planar speed to the walking Actor. PhysX uses smaller internal time steps because the 20 ms integration test failed stationary IMU calibration. The imported URDF, solver and contact impulses remain simulator-specific.
+
+HipPitch, KneePitch and AnklePitch have 9.8 N·m torque limits. HipYawPitch, HipRoll and AnkleRoll have 14.8 N·m limits. The Webots 005 scene uses two driven HipYawPitch joints with the same target. Other profiles retain the URDF mimic constraint. Older position-PD snapshots carry their original servo profile. See the [walking actuator settings](../environments/isaac_lab/setup/simulator_config.json) and [V6 hardware measurements](../docs/NAO_V6_HARDWARE_TESTS.md).
+
+### Walking policy velocity feedback
+
+New walk_forward_random_vx training runs use PhysX torso-frame velocity, gravity
+and angular rates, including their startup check. The standalone sensor check
+retains `environment.planar_velocity_estimator`. A torso-mounted Isaac Lab IMU
+samples specific force and angular rate every 4 ms. Five successive readings are
+averaged independently for each robot every 20 ms. The estimator
+calibrates on the last 0.5 s of each robot's standing reset, integrates each IMU
+sample and corrects velocity with leg encoder kinematics and the normal load on
+each foot every 40 ms. The Actor's planar velocity is expressed in the torso frame.
+Reward, trajectory reports and termination continue to use their existing PhysX
+measurements. Saved configurations without this estimator keep their original inputs.
 
 ## Run the saved SAC Actor on the Berlin United Webots NaoServer
 
@@ -16,22 +31,26 @@ From the project root, run the client in a Python environment with PyTorch and N
 & "$env:USERPROFILE\anaconda3\envs\webot\python.exe" .\sac_isaac_lab\runner\naoserver_actor.py --command 0.07756587 0 0 --seconds 5
 ```
 
-The client defaults to port 1412 and `walk_lateral_random_vx/runs/train_20261123T024754Z_1f09e7/checkpoints/latest.pth`. Use `--run` and `--checkpoint` for another checkpoint with the same observation contract. Reload the world between trials to restore the initial pose. The client sends the saved standing pose during settling and calibrates the accelerometer and gyro over the final half second. It integrates every simulation tick, corrects the accelerometer's displacement for its mounting offset, and measures torso translation over each policy interval. The Actor receives body-frame IMU velocity. The GPS columns in the CSV provide an independent reference. This estimator assumes a stationary start and accumulates drift during motion.
+The client defaults to port 1412 and the local `walk_lateral/runs/config_160698eeda46051d/train_20261210T105808Z_0dad3c65` run. Each launch selects its highest saved checkpoint step. On a different machine, pass `--run` to select an available run. Use `--run` and `--checkpoint` for another checkpoint with the same observation contract. Reload the world between trials to restore the initial pose. The client sends the saved standing pose during settling and calibrates the accelerometer and gyro over the final half second. It integrates every simulation tick, corrects the accelerometer's displacement for its mounting offset, and measures torso translation over each policy interval. The Actor receives body-frame IMU velocity. The GPS columns in the CSV provide an independent reference. This estimator assumes a stationary start and accumulates drift during motion.
 
 Logs go to `sac_isaac_lab/runtime/naoserver_actor/`. Rows correspond to policy decisions. Measured joint angles come from the incoming frame and targets apply to the following frames. The first GPS velocity is blank because it needs two policy frames. The client stops on the training tilt threshold or at the requested duration. The server-specific sensor mounting, foot-force proxy and joint layout are for this Webots world.
 
 ## Parallel walking resets
 
-For `walk_lateral` and `walk_lateral_random_vx`, each robot resets at its own origin.
+For `walk_forward_random_vx`, `walk_lateral`, and `walk_lateral_random_vx`, each robot resets at its own origin.
 The controller restores the standing joint targets, clears velocity and effort targets,
 and advances one control tick with the robot 10 cm above its configured spawn height.
 It then writes the standing pose and zero velocities again, 3 mm above the configured
 height so the foot collision boxes start clear of the floor. The configured settling
 period starts here. The Actor receives its first observation after settling.
 
-Walking peers continue taking one action per control tick. During the startup check,
-each robot can start its next trial as soon as it finishes its own reset. Robots that
-finish all trials return to standing while the remaining robots complete the check.
+Before Start or Continue, only robot 0 performs the walking check. The standalone
+PhysX walking check uses the same default. The shared scene still advances for all
+robots. `check_resets` and `check_steps` set the trial count and actions per trial.
+`check.json` records the scene size in `num_envs`, the tested IDs in `checked_env_ids`,
+and zero steps for untested robots. No optimizer updates occur during the check.
+Training then resets all configured robots and checks each robot as it settles.
+Walking peers continue taking one action per control tick during individual resets.
 
 ## Policy Visualization
 
@@ -88,7 +107,7 @@ Each run gets its own `evaluation/<batch>/report.md` and `results.json`.
 A qualifying run also gets `best_actor.pth`, containing Actor weights,
 architecture, configuration and source checkpoint identity.
 
-For `walk_lateral_random_vx`, **Start Training** initializes the actor from the expert policy in the Walk BC manifest. The critic, optimizers, and replay buffer start from scratch. **Continue Training** restores the model, optimizers, and step count from the selected checkpoint. Recovery checkpoints also restore the replay buffer.
+For `walk_lateral_random_vx`, **Start Training** loads the numbered 50,000-step lateral SAC checkpoint from the experiment's `initial_models/<start_model_run>/` directory. Its `training.py` selects the source run. The launcher checks the manifest and SHA-256 before creating a run. It transfers the Actor, both Critics and their targets, entropy coefficient, Adam states and update count. The new environment step counter starts at zero with an empty Replay Buffer. **Continue Training** restores the selected run's checkpoint. Recovery checkpoints also restore the Replay Buffer.
 
 ## Where to find files
 

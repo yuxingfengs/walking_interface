@@ -52,7 +52,29 @@
   "check_steps": 200,
   "check_resets": 2,
   "walking": {
+    "servo_profile": "webots_v5_servo",
     "physics_steps_per_action": 10,
+    "v6_physics_steps_per_action": 10,
+    "webots_005": {
+      "self_collisions": false,
+      "sole_size_m": [0.147, 0.089, 0.010],
+      "left_sole_center_m": [0.020, 0.007, -0.041],
+      "restitution": 0.3,
+      "bounce_threshold_m_s": 0.003
+    },
+    "webots_v5_servo": {
+      "command_period_s": 0.020,
+      "position_gain_per_s": 10.0,
+      "physx_velocity_damping_Nm_s_per_rad": 1000.0,
+      "velocity_limits_rad_s": {
+        "HipYawPitch": 4.16174, "HipRoll": 4.16174, "HipPitch": 6.40239,
+        "KneePitch": 6.40239, "AnklePitch": 6.40239, "AnkleRoll": 4.16174
+      },
+      "torque_limits_Nm": {
+        "HipYawPitch": 14.8, "HipRoll": 14.8, "HipPitch": 9.8,
+        "KneePitch": 9.8, "AnklePitch": 9.8, "AnkleRoll": 14.8
+      }
+    },
     "v6_position_servo": {
       "command_period_s": 0.012,
       "stiffness_fraction": 1.0,
