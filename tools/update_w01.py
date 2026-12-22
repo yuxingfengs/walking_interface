@@ -1,6 +1,5 @@
 """Install a pinned W01 revision without opening LoLA or touching trial data."""
 from concurrent.futures import ThreadPoolExecutor
-import json
 from pathlib import Path
 import re
 import shutil
@@ -27,28 +26,6 @@ walk/__init__.py walk/batch.py walk/bc_startup.py walk/measure.py walk/test_sine
 """.split()
 
 
-def merge_config(old_path, new_path):
-    old = json.loads(old_path.read_text(encoding="utf-8-sig"))
-    new = json.loads(new_path.read_text(encoding="utf-8-sig"))
-    walk = old.setdefault("walk", {})
-    old.setdefault("fsr_unit", walk.pop("fsr_unit", new["fsr_unit"]))
-    for key in ("sine_speed", "sine_step_ms"):
-        walk.pop(key, None)
-    walk.setdefault("frequency_hz", {}).pop("sine-walk", None)
-    for key in ("sine_tracking", "_sine_tracking_note", "_sine_cycle_ms_note"):
-        walk[key] = new["walk"][key]
-
-    def fill_missing(current, defaults):
-        for key, value in defaults.items():
-            if isinstance(value, dict):
-                fill_missing(current.setdefault(key, {}), value)
-            else:
-                current.setdefault(key, value)
-
-    fill_missing(old, new)
-    new_path.write_text(json.dumps(old, indent=2) + "\n", encoding="utf-8")
-
-
 def install(root, revision):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("Provide the full GitHub commit ID")
@@ -70,9 +47,6 @@ def install(root, revision):
         def fetch(name):
             path = stage / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            if name == "walking_joint_limits.json" and (target / name).is_file():
-                shutil.copy2(str(target / name), str(path))
-                return
             with urlopen(BASE.format(revision) + name, timeout=30) as response:
                 data = response.read()
             if name.endswith(".py"):
@@ -81,9 +55,6 @@ def install(root, revision):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(fetch, FILES))
-        config = "hardware_test_config.json"
-        if (target / config).is_file():
-            merge_config(target / config, stage / config)
         check = ("import hardware_test, hardware_trace, walk.measure; "
                  "from hardware_config import load_config; "
                  "from hardware_limits import walking_limits; "
@@ -92,11 +63,12 @@ def install(root, revision):
         subprocess.check_call([sys.executable, "-B", "-c", check], cwd=str(stage))
         subprocess.check_call([sys.executable, "-B", "-m", "unittest", "walk.test_sine_tracking"],
                               cwd=str(stage))
+        expected = {name: (stage / name).read_bytes() for name in FILES}
         changes = [n for n in FILES if not (target / n).exists()
-                   or (target / n).read_bytes() != (stage / n).read_bytes()]
+                   or (target / n).read_bytes() != expected[n]]
         if changes:
-            backup = Path(tempfile.mkdtemp(dir=str(root), prefix="backup-w01-"))
-            print("Backup:", backup)
+            # Keep rollback copies only until this install is complete.
+            backup = stage / ".rollback"
             for name in changes:
                 if (target / name).is_file():
                     (backup / name).parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +79,9 @@ def install(root, revision):
                     (target / name).parent.mkdir(parents=True, exist_ok=True)
                     (stage / name).replace(target / name)
                     replaced.append(name)
+                for name in FILES:
+                    if (target / name).read_bytes() != expected[name]:
+                        raise RuntimeError("Installed file differs from GitHub: {}".format(name))
             except BaseException:
                 for name in reversed(replaced):
                     if (backup / name).exists():
