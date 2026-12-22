@@ -1,0 +1,108 @@
+{
+  "stiffness": {
+    "HeadYaw": 0.6,
+    "HeadPitch": 0.6,
+    "LShoulderPitch": 0.8,
+    "LShoulderRoll": 0.8,
+    "LElbowYaw": 0.8,
+    "LElbowRoll": 0.8,
+    "LWristYaw": 0.8,
+    "LHand": 0.8,
+    "RShoulderPitch": 0.8,
+    "RShoulderRoll": 0.8,
+    "RElbowYaw": 0.8,
+    "RElbowRoll": 0.8,
+    "RWristYaw": 0.8,
+    "RHand": 0.8,
+    "LHipYawPitch": 0.8,
+    "LHipRoll": 0.8,
+    "LHipPitch": 0.8,
+    "LKneePitch": 0.8,
+    "LAnklePitch": 0.8,
+    "LAnkleRoll": 0.8,
+    "RHipRoll": 0.8,
+    "RHipPitch": 0.8,
+    "RKneePitch": 0.8,
+    "RAnklePitch": 0.8,
+    "RAnkleRoll": 0.8
+  },
+  "fsr_unit": "kg",
+  "static": {
+    "seconds": 5.0
+  },
+  "motion": {
+    "seconds": {
+      "head_align": 2.0,
+      "sit": 3.0,
+      "sit-stand": 3.0,
+      "expert_crouch": 2.0,
+      "expert_transition": 1.0,
+      "expert_hold": 1.56,
+      "baseline": 1.0,
+      "step": 4.0,
+      "smooth": 4.0,
+      "sine": 2.0,
+      "return_hold": 1.0
+    },
+    "amplitude": 0.05,
+    "all_amplitude": 0.035,
+    "repeats": 3,
+    "waveform": "smooth"
+  },
+  "walk": {
+    "stand_first": false,
+    "accel_signs": [-1, -1, -1],
+    "gyro_signs": [1, 1, 1],
+    "seconds": {
+      "sine-walk": 3.0,
+      "bc-walk": 1.0
+    },
+    "sine_cycle_ms": 552,
+    "_sine_cycle_ms_note": "Full gait cycle in ms. Use an integer multiple of 24 greater than 24. Normal = 552 ms, half speed = 1104 ms.",
+    "sine_amplitudes_rad": {
+      "roll": 0.17,
+      "knee_pitch": 0.20,
+      "hip_pitch_cos": 0.20,
+      "ankle_pitch_cos": 0.20
+    },
+    "sine_leg_stiffness": 0.85,
+    "sine_tracking": {
+      "startup_only": false,
+      "startup_frames": 8,
+      "max_error_rad": 0.10,
+      "max_repeats": 6
+    },
+    "_sine_tracking_note": "W01 only. false checks every target, true checks the first startup_frames targets once. Repeat the whole pose above max_error_rad. Stop if still outside tolerance after max_repeats.",
+    "feedback_delay_frames": 4,
+    "frequency_hz": {
+      "bc-walk": 0.6366197723675814
+    }
+  },
+  "outputs": {
+    "static": {
+      "directory": "static/results",
+      "static": "standing",
+      "read-only": "static_read_only",
+      "relaxed-exchange": "static_relaxed",
+      "support": "support_{condition}",
+      "imu-axis": "imu_{axis}"
+    },
+    "motion": {
+      "directory": "motion/results",
+      "sit": "sit",
+      "sit-stand": "sit_stand",
+      "stand-to-expert": "stand_to_expert",
+      "joint": "{joint}_{waveform}",
+      "walking-joints": "walking_joints_{waveform}",
+      "motion-all": "motion_all",
+      "suite-trial": "M{number:02d}_{name}"
+    },
+    "walk": {
+      "directory": "walk/results",
+      "sine-walk": "sine_walk",
+      "bc-walk": "bc005_walk",
+      "walk-all": "walk_all",
+      "suite-trial": "W{number:02d}_{name}"
+    }
+  }
+}
